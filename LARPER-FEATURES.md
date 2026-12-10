@@ -6,6 +6,10 @@ Compared with [CNF-Larp](https://git.gtahub.st/recklessfish/CNF-Larp) at commit 
 - Any other name is the fork or person it came from.
 - Larper is now built on [DelusionFix](https://github.com/DelusionalWizard/DelusionFix) 1.7.2, which gathers work from many forks.
 
+## Using these ideas
+
+I'd love for people to implement my own ideas and features (the ones marked **our own**) in their projects. I'd appreciate credit: **khokiwd** (Larper).
+
 ## Menus and interface
 
 - Larper Settings menu on F1 with new tabs, layout, black and grey theme and sharp corners: **our own**, first modelled on [Darner](https://git.gtahub.st/TrustNo1/Darner)'s F1 menu
