@@ -8,7 +8,7 @@ Compared with [CNF-Larp](https://git.gtahub.st/recklessfish/CNF-Larp) at commit 
 
 ## Using these ideas
 
-I'd love for people to implement my own ideas and features (the ones marked **our own**) in their projects. I'd appreciate credit: **khokiwd** (Larper).
+I'd love for people to implement my own ideas and features (the ones marked **our own**) in their projects. I'd appreciate credit: **mtuppy** (Larper).
 
 ## Menus and interface
 

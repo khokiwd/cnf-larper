@@ -9,7 +9,7 @@ A compatibility layer for running an Xbox title on Windows from files you supply
 
 ## Using these ideas
 
-I'd love for people to implement my own ideas and features in their projects, but I'd appreciate credit: **khokiwd** (Larper). The [feature list](LARPER-FEATURES.md) says which ones they are. Everything credited there to someone else is theirs.
+I'd love for people to implement my own ideas and features in their projects, but I'd appreciate credit: **mtuppy** (Larper). The [feature list](LARPER-FEATURES.md) says which ones they are. Everything credited there to someone else is theirs.
 
 ## Building
 
