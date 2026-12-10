@@ -1,6 +1,6 @@
 # Larper
 
-A compatibility layer for running an Xbox Series title on Windows from files you supply, with its own settings menu, effect toggles and camera options.
+A compatibility layer for running an Xbox title on Windows from files you supply, with its own settings menu, effect toggles and camera options.
 
 **This repository contains no game files or assets.** You need your own copy of the game. It is not affiliated with or endorsed by the game's developer or publisher.
 
