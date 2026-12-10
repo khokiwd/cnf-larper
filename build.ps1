@@ -75,7 +75,7 @@ if (Test-Path -LiteralPath $shaderSrc) {
 Copy-Item -LiteralPath (Join-Path $src 'LICENSE') -Destination (Join-Path $OutDir 'LICENSE') -Force
 $stamp = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
 $cpu = if ($NativeCpu) { 'native (build machine instruction set)' } else { 'portable' }
-@("DelusionFix (larp.exe) built locally from source on $stamp", "CPU code generation: $cpu") |
+@("Larper (larp.exe) built from source on $stamp", "CPU code generation: $cpu") |
     Set-Content -LiteralPath (Join-Path $OutDir 'BUILD.txt') -Encoding UTF8
 
 Write-Host ''
