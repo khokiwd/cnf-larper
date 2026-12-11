@@ -330,6 +330,26 @@ struct Plan {
     hosts: Vec<usize>,
 }
 
+/// [`summary`]'s weights of `hosts` added up, stopping once they reach
+/// `threshold`; `None` if they never do.
+fn weight_at_least(hosts: &[Vec<&super::HostList>], threshold: u64) -> Option<u64> {
+    use super::Step;
+    let mut total = 0u64;
+    for h in hosts.iter().flatten() {
+        let d = h.deferred();
+        total += 1 + d.copies.len() as u64;
+        for step in &d.copies {
+            if let &Step::Copy(_, _, len, _) | &Step::Fill(_, _, len, _) = step {
+                total += (len >> 16) as u64;
+            }
+        }
+        if total >= threshold {
+            return Some(total);
+        }
+    }
+    None
+}
+
 /// Plans the cuts of `lists` (the call's lists that run at once).
 fn plan(lists: &[This]) -> Plan {
     let n = lists.len();
@@ -345,6 +365,12 @@ fn plan(lists: &[This]) -> Plan {
             add(CUT_TWICE, 1);
             return whole;
         }
+    }
+    // Most calls are too small to split: their weight is known from the step
+    // lists alone, without the line's lock and clone or a summary per list.
+    if weight_at_least(&hosts, MIN_WEIGHT).is_none() {
+        add(SMALL, 1);
+        return whole;
     }
     let (written, by_copy) = {
         let line = super::line();

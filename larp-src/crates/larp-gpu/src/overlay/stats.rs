@@ -4,8 +4,10 @@
 //! rate, the build, the picture (render and output size, upscaler, frame
 //! generation, Reflex, ray tracing), the card, memory, the processor and the
 //! PC's parts; under them four graphs of the last two minutes (frame rate, the
-//! game's CPU, its memory, the card's memory) and two bars: where a frame's
-//! time goes against 30 FPS, and what holds the card's memory. Made again
+//! game's CPU, its memory, the card's memory) and two bars, each with a line
+//! for every part: where a frame's time goes against 30 FPS (the places
+//! `crate::submitzones` times, and the title's own work), and what holds the
+//! card's memory. Made again
 //! twice a second from the layer's counters; a part each with
 //! `LARP_PANEL_<PART>=0/1` (FPS, GAME, PICTURE, GPU, MEMORY, CPU, SPECS, COST,
 //! GRAPHS), shown from the start with `LARP_PERF_OVERLAY=1`.
@@ -14,7 +16,8 @@
 //! a line under the bar names it in full with its GB or milliseconds.
 //!
 //! Ported from Darner's darner-gpu/src/overlay/stats.rs (its F2 advisor is
-//! not).
+//! not); the phases and the lines under the bars after its `dstats.rs` and
+//! `perf.rs`.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -23,6 +26,7 @@ use std::time::{Duration, Instant};
 use super::canvas::{Canvas, Face, Rgb, border, layout_scale, s, shadow, text_px, theme, ui_scale};
 use super::{Content, Picture, Place, Tone};
 use crate::hostmem::Pool;
+use crate::submitzones::{PLACES, Place as Stage, SLOTS};
 
 /// How often the numbers change.
 const EVERY: Duration = Duration::from_millis(500);
@@ -43,8 +47,8 @@ const GRAPH_COLOURS: [Rgb; GRAPHS] = [theme::PINK, theme::CYAN, (150, 150, 156),
 /// across it marks 30 FPS.
 const FRAMETIME_TOP: f32 = 50.0;
 
-/// Where the panel was dragged to, as parts of the picture's size; none: the
-/// top left corner.
+/// Where the panel was dragged to, as parts of the picture's size; none: its
+/// first place ([`position`]).
 static AT: Mutex<Option<(f32, f32)>> = Mutex::new(None);
 /// Where the panel was last copied: the picture's size, and the box's left,
 /// top, width and height on it.
@@ -53,7 +57,7 @@ static PLACED: Mutex<Option<((u32, u32), [u32; 4])>> = Mutex::new(None);
 static GRABBED: Mutex<(i32, i32)> = Mutex::new((0, 0));
 
 /// The player's size of the panel as a multiple of the picture's own.
-static SIZE: Mutex<f32> = Mutex::new(1.0);
+static SIZE: Mutex<f32> = Mutex::new(0.975);
 /// The size changed: the panel is made again at the next present.
 static REDRAW: AtomicBool = AtomicBool::new(false);
 
@@ -150,9 +154,10 @@ pub(super) fn release_corner() {
     }
 }
 
-/// The upper left corner of a box of `size` on a picture of `output`, `inset`
-/// from the corner while it was not dragged.
-fn position(output: (u32, u32), size: (u32, u32), inset: u32) -> (u32, u32) {
+/// The upper left corner of a box of `size` on a picture of `output`: near the
+/// upper right while it was not dragged, 31 from the right and 27 from the top
+/// of a 2160 line picture.
+fn position(output: (u32, u32), size: (u32, u32)) -> (u32, u32) {
     // While a corner is held the opposite one stays where it is.
     if let Some(held) = *HELD.lock().unwrap_or_else(|e| e.into_inner()) {
         let from = |anchor: u32, before: bool, part: u32, whole: u32| {
@@ -161,7 +166,10 @@ fn position(output: (u32, u32), size: (u32, u32), inset: u32) -> (u32, u32) {
         return (from(held.anchor.0, held.right, size.0, output.0), from(held.anchor.1, held.bottom, size.1, output.1));
     }
     match *AT.lock().unwrap_or_else(|e| e.into_inner()) {
-        None => (inset, inset),
+        None => {
+            let scaled = |at_2160: u32| (at_2160 * output.1 + 1080) / 2160;
+            (output.0.saturating_sub(size.0 + scaled(31)), scaled(27).min(output.1.saturating_sub(size.1)))
+        }
         Some((x, y)) => {
             let along = |whole: u32, part: f32, size: u32| ((whole as f32 * part).round() as u32).min(whole.saturating_sub(size));
             (along(output.0, x, size.0), along(output.1, y, size.1))
@@ -170,8 +178,8 @@ fn position(output: (u32, u32), size: (u32, u32), inset: u32) -> (u32, u32) {
 }
 
 /// [`position`] for the copy into the picture, kept for the mouse.
-pub(super) fn corner(output: (u32, u32), size: (u32, u32), inset: u32) -> (u32, u32) {
-    let (x, y) = position(output, size, inset);
+pub(super) fn corner(output: (u32, u32), size: (u32, u32)) -> (u32, u32) {
+    let (x, y) = position(output, size);
     *PLACED.lock().unwrap_or_else(|e| e.into_inner()) = Some((output, [x, y, size.0, size.1]));
     (x, y)
 }
@@ -208,33 +216,30 @@ const PIECE_LEAST: u64 = 100 << 20;
 const OTHER: &str = "OTH";
 const OTHER_FULL: &str = "SMALLER PARTS";
 const DRIVER: &str = "DRV";
-const DRIVER_FULL: &str = "DRIVER AND OTHERS";
-const DRIVER_COLOUR: Rgb = (112, 112, 118);
+const DRIVER_FULL: &str = "NAMED BY NO POOL";
+const DRIVER_COLOUR: Rgb = (112, 118, 136);
 /// The free space of the layer's heaps on the card.
-const FREE: (&str, &str, Rgb) = ("FRE", "FREE IN THE LAYER'S HEAPS", (100, 100, 106));
+const FREE: (&str, &str, Rgb) = ("FRE", "HEAPS' FREE SPACE", (112, 132, 162));
+/// A part of the card's memory under this many bytes has no line of its own.
+const ROW_LEAST: u64 = 64 << 20;
 
-/// A grey of the menu's, `v` bright.
-const fn grey(v: u8) -> Rgb {
-    (v, v, v.saturating_add(4))
-}
-
-/// The VRAM bar's short name, full name and colour of a pool of the
-/// layer's (`crate::hostmem`).
+/// The short name, full name and colour of a pool of the layer's
+/// (`crate::hostmem`), for the VRAM bar and its lines.
 fn look(pool: Pool) -> (&'static str, &'static str, Rgb) {
     match pool {
-        Pool::Streamed => ("STR", "STREAMED TEXTURES", grey(238)),
-        Pool::Textures => ("TEX", "TEXTURES AND TARGETS", grey(196)),
-        Pool::Copies => ("CPY", "COPIES OF TITLE MEMORY", grey(160)),
-        Pool::FedHeap => ("FED", "GRAPHICS HEAP", grey(218)),
-        Pool::Geometry => ("GEO", "GEOMETRY", grey(134)),
-        Pool::RayTracing => ("BVH", "RAY TRACING", grey(180)),
-        Pool::Bind => ("BND", "BINDING", grey(150)),
-        Pool::FrameGen => ("FG", "FRAME GENERATION", grey(206)),
-        Pool::Sharpen => ("SHP", "SHARPENING", grey(122)),
-        Pool::Upload => ("UPL", "UPLOAD", grey(228)),
-        Pool::ReadBack => ("RBK", "READ-BACK", grey(168)),
-        Pool::Diagnostics => ("DIA", "DIAGNOSTICS", grey(110)),
-        Pool::AliasPool => ("ALI", "ALIAS POOL", grey(188)),
+        Pool::Streamed => ("STR", "STREAMED TEXTURES", (86, 156, 255)),
+        Pool::Textures => ("TEX", "TEXTURE OBJECTS", (255, 146, 72)),
+        Pool::Copies => ("TIT", "TITLE MEMORY COPIES", (96, 206, 124)),
+        Pool::FedHeap => ("FED", "FED GRAPHICS HEAP", (236, 206, 76)),
+        Pool::Geometry => ("GEO", "GEOMETRY PIECES", (184, 124, 255)),
+        Pool::RayTracing => ("RAY", "RAY TRACING", (255, 98, 124)),
+        Pool::Bind => ("BIN", "BIND SCRATCH, TABLES", (80, 214, 214)),
+        Pool::FrameGen => ("FG", "FRAME GENERATION", (244, 124, 206)),
+        Pool::Sharpen => ("SHP", "SHARPENING", (140, 232, 176)),
+        Pool::Upload => ("UPL", "UPLOAD, STAGING", (168, 196, 92)),
+        Pool::ReadBack => ("RBK", "READ-BACKS", (204, 164, 126)),
+        Pool::Diagnostics => ("DIA", "DIAGNOSTICS", (164, 164, 196)),
+        Pool::AliasPool => ("ALI", "ALIAS POOL, SHARED", (226, 232, 120)),
     }
 }
 
@@ -263,7 +268,7 @@ fn detail(piece: &Piece, unit: Unit) -> StatRow {
         Unit::Bytes => format!("{:.2} GB", piece.amount as f64 / (1u64 << 30) as f64),
         Unit::Micros => format!("{:.1} MS", piece.amount as f64 / 1e3),
     };
-    StatRow::Metric { label: piece.full.to_owned(), value, color: piece.color, bold: true, small: true }
+    StatRow::Metric { label: piece.full.to_owned(), value, color: piece.color, bold: false, small: true }
 }
 
 /// `all` largest first, those under `least` and those named [`OTHER`] joined
@@ -278,10 +283,11 @@ fn largest_first(all: Vec<Piece>, least: u64) -> Vec<Piece> {
     out
 }
 
-/// The VRAM bar's parts: the layer's pools on the card and its heaps' free
-/// space, and what DXGI says is `used` past their sum; largest first, those
-/// under [`PIECE_LEAST`] joined into [`OTHER`] at the end.
-fn vram_pieces(used: u64) -> Vec<Piece> {
+/// The card's memory: the VRAM bar's parts (the layer's pools and its heaps'
+/// free space, largest first, those under [`PIECE_LEAST`] joined into
+/// [`OTHER`], then what DXGI says is `used` past their sum), and every part
+/// of [`ROW_LEAST`] or more, largest first, for the lines under the bar.
+fn vram_pieces(used: u64) -> (Vec<Piece>, Vec<Piece>) {
     let a = crate::hostmem::now();
     let card = crate::hostmem::Place::Card;
     let mut all: Vec<Piece> = a
@@ -297,8 +303,15 @@ fn vram_pieces(used: u64) -> Vec<Piece> {
         all.push(Piece { name: FREE.0, full: FREE.1, amount: free, color: FREE.2 });
     }
     let sum: u64 = all.iter().map(|p| p.amount).sum();
-    all.push(Piece { name: DRIVER, full: DRIVER_FULL, amount: used.saturating_sub(sum), color: DRIVER_COLOUR });
-    largest_first(all, PIECE_LEAST)
+    let mut bar = largest_first(all.clone(), PIECE_LEAST);
+    if used > sum {
+        let driver = Piece { name: DRIVER, full: DRIVER_FULL, amount: used - sum, color: DRIVER_COLOUR };
+        bar.push(driver.clone());
+        all.push(driver);
+    }
+    all.retain(|p| p.amount >= ROW_LEAST);
+    all.sort_by(|a, b| b.amount.cmp(&a.amount));
+    (bar, all)
 }
 
 /// Where each part of a bar lies across `x0..x1`, as its parts over `whole`:
@@ -325,21 +338,103 @@ fn spans(pieces: &[Piece], whole: u64, x0: u32, x1: u32) -> Vec<(u32, u32)> {
 const TARGET_US: u64 = 33_333;
 /// The time bar's parts under this many microseconds are joined into [`OTHER`].
 const TIME_LEAST: u64 = 500;
-/// How much of each new sample the time bar takes; the rest is what it
-/// showed, so that one slow second does not throw it about.
-const SMOOTH: f64 = 0.25;
+/// How much of each new sample the phases take; the rest is what they
+/// showed, so that one slow half second does not throw them about.
+const SMOOTH: f32 = 0.25;
+/// A phase under this many microseconds has no line of its own.
+const LINE_LEAST: u64 = 50;
 
-/// The parts of a frame's time the layer's frame line counts (`crate::host`):
-/// preparing submissions (less the copies), copying title memory, copying
-/// back, waiting for the card, and the rest of the frame outside submissions.
-const STAGES: [(&str, &str, Rgb); TIMES] = [
-    ("PRP", "PREPARING SUBMISSIONS", grey(232)),
-    ("CPY", "COPYING TITLE MEMORY", grey(190)),
-    ("BCK", "COPYING BACK", grey(156)),
-    ("GPW", "WAITING FOR THE CARD", grey(212)),
-    ("OUT", "OUTSIDE SUBMISSIONS", DRIVER_COLOUR),
+/// The parts of a frame's time, one for each place `crate::submitzones`
+/// times, in its order: short name, full name and colour.
+const PHASES: [(&str, &str, Rgb); PLACES] = [
+    ("LCK", "LOCK WAIT", (255, 120, 110)),
+    ("PLN", "PLANNING", (120, 230, 180)),
+    ("SET", "SETTLES", (255, 160, 90)),
+    ("SWP", "SWEEP", (150, 200, 120)),
+    ("BEG", "BEGIN", (110, 200, 150)),
+    ("WW", "WRITE WATCH", (255, 190, 70)),
+    ("STP", "LIST STEPS", (80, 214, 230)),
+    ("PRE", "PRELUDES", (100, 180, 230)),
+    ("FLS", "FLUSHES", (120, 160, 240)),
+    ("SNP", "SNAPSHOTS", (140, 210, 235)),
+    ("PCS", "PIECES SENT", (190, 150, 255)),
+    ("TXS", "TEXTURES SENT", (210, 130, 250)),
+    ("SML", "SMALL COPIES SENT", (230, 160, 240)),
+    ("CPY", "CARD COPIES", (244, 124, 206)),
+    ("EXE", "EXECUTE", (170, 155, 255)),
+    ("AFT", "AFTER SENDING", (160, 240, 205)),
+    ("SYN", "WAITED-FOR LISTS", (255, 98, 124)),
+    ("TQ", "TITLE QUEUE CALLS", (255, 140, 70)),
+    ("JON", "JOINING FLIGHTS", (200, 120, 255)),
+    ("FLT", "FLIGHT WAITS", (180, 100, 230)),
+    ("LND", "LANDINGS", (255, 230, 100)),
+    ("REL", "HELD RELEASES", (230, 210, 120)),
+    ("PRS", "PRESENT", (86, 156, 255)),
+    ("SIG", "QUEUE SIGNALS", (168, 196, 92)),
+    ("QW", "QUEUE WAITS", (204, 164, 126)),
+    ("FW", "FRAME WAIT", (136, 140, 150)),
 ];
-const TIMES: usize = 5;
+/// The rest of the frame on its thread: the title's game and render code, and
+/// our recording of its lists inside its calls.
+const OUTSIDE: (&str, &str, Rgb) = ("TTL", "TITLE'S OWN WORK", (112, 118, 136));
+
+/// Milliseconds a frame: the frame thread's places, and the submit work of
+/// the other threads beside it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Phases {
+    frame: [f32; PLACES],
+    others: f32,
+}
+
+/// The phases of `frames` frames from the places' times `then` and `now`. The
+/// frame's thread is the one with the most time in the title's present (else
+/// the most of all).
+fn phases(then: &[[u64; PLACES]; SLOTS], now: &[[u64; PLACES]; SLOTS], frames: f32) -> Phases {
+    let delta: [[u64; PLACES]; SLOTS] = std::array::from_fn(|t| std::array::from_fn(|p| now[t][p].saturating_sub(then[t][p])));
+    let total = |t: usize| delta[t].iter().sum::<u64>();
+    let present = Stage::Present as usize;
+    let thread = (0..SLOTS)
+        .filter(|&t| delta[t][present] > 0)
+        .max_by_key(|&t| delta[t][present])
+        .or_else(|| (0..SLOTS).max_by_key(|&t| total(t)))
+        .unwrap_or(0);
+    let ms = |ns: u64| ns as f32 / 1e6 / frames.max(1.0);
+    Phases {
+        frame: std::array::from_fn(|p| ms(delta[thread][p])),
+        others: ms((0..SLOTS).filter(|&t| t != thread).map(total).sum()),
+    }
+}
+
+/// The rows of the phases `p` of a frame of `frame_ms`: the FRAME bar, the
+/// total, a line for each part (the largest first) and the other threads.
+fn phase_rows(p: &Phases, frame_ms: f32) -> Vec<StatRow> {
+    let us = |ms: f32| (ms.max(0.0) * 1e3).round() as u64;
+    let ours: f32 = p.frame.iter().sum();
+    let outside = (frame_ms - ours).max(0.0);
+    let mut all: Vec<Piece> = PHASES.iter().zip(p.frame).map(|(&(name, full, color), ms)| Piece { name, full, amount: us(ms), color }).collect();
+    all.push(Piece { name: OUTSIDE.0, full: OUTSIDE.1, amount: us(outside), color: OUTSIDE.2 });
+    let mut rows = vec![StatRow::Bar {
+        name: "FRAME",
+        unit: Unit::Micros,
+        pieces: largest_first(all.clone(), TIME_LEAST),
+        whole: (TARGET_US * 3 / 2).max(us(frame_ms.max(ours))),
+        mark: TARGET_US,
+        over: true,
+        hover: None,
+    }];
+    rows.push(StatRow::Metric {
+        label: "PHASES PER FRAME".to_owned(),
+        value: format!("{ours:.1} + {outside:.1} = {frame_ms:.1} MS"),
+        color: theme::TEXT,
+        bold: true,
+        small: true,
+    });
+    all.retain(|p| p.amount >= LINE_LEAST);
+    all.sort_by(|a, b| b.amount.cmp(&a.amount));
+    rows.extend(all.iter().map(|p| detail(p, Unit::Micros)));
+    rows.push(small("OTHER THREADS", format!("{:.1} MS", p.others)));
+    rows
+}
 
 /// The frame line's figures of its last second, as f32 bits (NaN before the
 /// first): the card's busy share in percent, MB of title memory a frame
@@ -351,9 +446,6 @@ const BUSY: usize = 0;
 const COPIED: usize = 1;
 const DRAWS: usize = 2;
 const DROPPED: usize = 3;
-const PREPARE: usize = 4;
-const COPY: usize = 5;
-const BACK: usize = 6;
 const WAIT: usize = 7;
 
 /// The frame line's figures of the second just counted (`crate::host`'s
@@ -368,31 +460,6 @@ pub(crate) fn second(figures: [f64; 8]) {
 fn figures() -> Option<[f64; 8]> {
     let f = SECOND.each_ref().map(|a| f64::from(f32::from_bits(a.load(Ordering::Relaxed))));
     (!f[BUSY].is_nan()).then_some(f)
-}
-
-/// The time bar's samples of one text, in microseconds a frame, from the
-/// frame line's figures `f` and the frame's time `ms`.
-fn time_samples(f: &[f64; 8], ms: f64) -> [f64; TIMES] {
-    let copy = f[COPY].max(0.0);
-    let mut out = [(f[PREPARE] - copy).max(0.0), copy, f[BACK].max(0.0), f[WAIT].max(0.0), 0.0].map(|ms| ms * 1e3);
-    let inside: f64 = out[..TIMES - 1].iter().sum();
-    out[TIMES - 1] = (ms * 1e3 - inside).max(0.0);
-    out
-}
-
-/// `smooth` moved toward `new` by [`SMOOTH`]; `new` itself the first time.
-fn smoothed(smooth: Option<[f64; TIMES]>, new: [f64; TIMES]) -> [f64; TIMES] {
-    match smooth {
-        Some(old) => std::array::from_fn(|i| old[i] * (1.0 - SMOOTH) + new[i] * SMOOTH),
-        None => new,
-    }
-}
-
-/// The FRAME bar's parts from smoothed samples `t`: largest first, the small
-/// ones at the end.
-fn time_pieces(t: &[f64; TIMES]) -> Vec<Piece> {
-    let all = STAGES.iter().zip(t).map(|(&(name, full, color), &us)| Piece { name, full, amount: us.round() as u64, color }).collect();
-    largest_first(all, TIME_LEAST)
 }
 
 /// The output's size as the last present had it (width in the high half).
@@ -665,8 +732,11 @@ struct Panel {
     presents: u64,
     /// The graphs' samples, 0 to 1 of their scales ([`GRAPHS`]).
     history: Vec<Vec<f32>>,
-    /// The time bar's samples, smoothed ([`smoothed`]).
-    times: Option<[f64; TIMES]>,
+    /// Whether the first frame was seen: from it on, intervals are counted.
+    started: bool,
+    /// The places' times at `since`, and the phases shown, smoothed.
+    spent: [[u64; PLACES]; SLOTS],
+    phases: Option<Phases>,
     /// What making the last text took.
     cost: Duration,
     /// The last view made, before the mouse's part is marked in it.
@@ -685,7 +755,9 @@ impl Panel {
             worst: 0.0,
             presents: 0,
             history: vec![Vec::new(); GRAPHS],
-            times: None,
+            started: false,
+            spent: [[0; PLACES]; SLOTS],
+            phases: None,
             cost: Duration::ZERO,
             base: None,
             hover: None,
@@ -695,21 +767,22 @@ impl Panel {
     /// A frame was presented: the panel's view when it is due.
     fn frame(&mut self) -> Option<View> {
         let now = Instant::now();
-        if self.frames == 0 {
+        if !self.started {
             // Shown from here on, whatever the hidden gap was: it is not a
-            // frame time.
+            // frame time. The frames after this one are counted, so that
+            // each interval holds as many frame times as frames.
+            self.started = true;
             (self.since, self.last, self.worst) = (now, now, 0.0);
             self.presents = super::perf::presents();
-            self.times = None;
+            self.spent = crate::submitzones::spent_now();
+            return None;
         }
         let this = (now - self.last).as_secs_f64() * 1e3;
-        if self.frames > 0 {
-            let times = &mut self.history[0];
-            if times.len() == HISTORY {
-                times.remove(0);
-            }
-            times.push(this as f32 / FRAMETIME_TOP);
+        let times = &mut self.history[0];
+        if times.len() == HISTORY {
+            times.remove(0);
         }
+        times.push(this as f32 / FRAMETIME_TOP);
         self.frames += 1;
         self.worst = self.worst.max(this);
         self.last = now;
@@ -725,6 +798,16 @@ impl Panel {
         let shown_fps = presents.saturating_sub(self.presents) as f64 / elapsed.as_secs_f64();
         let drawing = Duration::from_nanos(DRAWING_NS.swap(0, Ordering::Relaxed));
         let cost = (self.cost + drawing).as_secs_f64() * 1e6 / frames;
+        let spent = crate::submitzones::spent_now();
+        let fresh = phases(&self.spent, &spent, self.frames as f32);
+        self.spent = spent;
+        self.phases = Some(match self.phases {
+            Some(old) => Phases {
+                frame: std::array::from_fn(|p| old.frame[p] + SMOOTH * (fresh.frame[p] - old.frame[p])),
+                others: old.others + SMOOTH * (fresh.others - old.others),
+            },
+            None => fresh,
+        });
         let view = self.view(ms, shown_fps, cost);
         (self.since, self.frames, self.worst, self.presents) = (now, 0, 0.0, presents);
         self.cost = now.elapsed();
@@ -919,27 +1002,18 @@ impl Panel {
             rows.extend(group);
         }
 
-        // The rows under the graphs: where a frame's time goes against 30 FPS,
-        // and what holds the card's memory.
+        // The rows under the graphs: where a frame's time goes against 30 FPS
+        // and what holds the card's memory, each a bar and a line a part.
         let mut below = Vec::new();
         if parts.graphs {
-            if let Some(f) = f {
-                let times = smoothed(self.times, time_samples(&f, ms));
-                self.times = Some(times);
-                below.push(StatRow::Bar {
-                    name: "FRAME",
-                    unit: Unit::Micros,
-                    pieces: time_pieces(&times),
-                    whole: TARGET_US * 3 / 2,
-                    mark: TARGET_US,
-                    over: true,
-                    hover: None,
-                });
+            if let Some(p) = &self.phases {
+                below.extend(phase_rows(p, ms as f32));
             }
             if groups.is_some() {
-                let pieces = vram_pieces(used);
+                let (pieces, lines) = vram_pieces(used);
                 let whole = pieces.iter().map(|p| p.amount).sum::<u64>().max(budget).max(used);
                 below.push(StatRow::Bar { name: "VRAM", unit: Unit::Bytes, pieces, whole, mark: budget, over: false, hover: None });
+                below.extend(lines.iter().map(|p| detail(p, Unit::Bytes)));
             }
         }
         View { rows, graphs: parts.graphs.then(|| self.history.clone()), below }
@@ -1277,11 +1351,47 @@ fn hover_now(base: &View, was: Option<(usize, usize)>) -> Option<(usize, usize)>
     let pct = fitting(width, height, |pct| (stats_measures(pct).width, stats_places(&base.rows, graphs, &below, pct).height))?;
     let (w, h) = (stats_measures(pct).width, stats_places(&base.rows, graphs, &below, pct).height);
     // Where `super::record` copies it.
-    let (x, y) = position((width, height), (w, h), margin(height));
+    let (x, y) = position((width, height), (w, h));
     let (mx, my) = super::client_to_output(super::cursor_client()?, (width, height))?;
     let at = (mx.checked_sub(x)?, my.checked_sub(y)?);
     if at.0 >= w || at.1 >= h {
         return None;
     }
     bar_hover(&base.rows, graphs, &below, pct, at)
+}
+
+#[cfg(test)]
+mod phase_tests {
+    use super::*;
+
+    #[test]
+    fn the_presenting_thread_is_the_frames_and_the_parts_add_up() {
+        let then = [[0; PLACES]; SLOTS];
+        let mut now = then;
+        // Thread 2 presents: 2 ms in present and 1 ms executing a frame over 10 frames.
+        now[2][Stage::Present as usize] = 20_000_000;
+        now[2][Stage::Execute as usize] = 10_000_000;
+        // Thread 5 does more submit work but does not present.
+        now[5][Stage::Steps as usize] = 90_000_000;
+        let p = phases(&then, &now, 10.0);
+        assert_eq!(p.frame[Stage::Present as usize], 2.0);
+        assert_eq!(p.frame[Stage::Steps as usize], 0.0);
+        assert_eq!(p.others, 9.0);
+        let rows = phase_rows(&p, 18.0);
+        let text: Vec<(String, String)> = rows
+            .iter()
+            .filter_map(|r| match r {
+                StatRow::Metric { label, value, .. } => Some((label.clone(), value.clone())),
+                _ => None,
+            })
+            .collect();
+        let expected = [
+            ("PHASES PER FRAME", "3.0 + 15.0 = 18.0 MS"),
+            ("TITLE'S OWN WORK", "15.0 MS"),
+            ("PRESENT", "2.0 MS"),
+            ("EXECUTE", "1.0 MS"),
+            ("OTHER THREADS", "9.0 MS"),
+        ];
+        assert_eq!(text, expected.map(|(a, b)| (a.to_owned(), b.to_owned())));
+    }
 }

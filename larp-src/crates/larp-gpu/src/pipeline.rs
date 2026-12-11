@@ -68,6 +68,9 @@ pub(crate) struct Shader {
     pub(crate) cull: bool,
     /// One of the title's final composite programs (`crate::postfx`).
     pub(crate) composite: bool,
+    /// One of the programs writing the title's output table
+    /// (`crate::lut_out::writer`).
+    pub(crate) output_table: bool,
     counted: bool,
     /// The PostFX effects the program has ([`Shader::effects`]).
     effects: OnceLock<crate::strips::Mask>,
@@ -114,6 +117,7 @@ fn twins(shaders: &[Arc<Shader>], mask: crate::strips::Mask) -> Vec<Arc<Shader>>
                         quad: OnceLock::new(),
                         cull: s.cull,
                         composite: s.composite,
+                        output_table: s.output_table,
                         counted: false,
                         effects: OnceLock::from(s.effects()),
                     })
@@ -191,6 +195,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
             Arc::new(Shader {
                 stage,
                 composite: crate::postfx::is_composite(stage, &hash),
+                output_table: crate::lut_out::writer(stage, &hash),
                 counted: true,
                 hash,
                 container: bytes.to_vec(),
@@ -476,6 +481,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         quad: OnceLock::new(),
         cull: first.cull,
         composite: first.composite,
+        output_table: false,
         counted: false,
         // (no program of its own to look in)
         effects: OnceLock::from(0),
@@ -1090,6 +1096,12 @@ pub fn wait_until_all_made() {
 /// Enables late graphics warmup once the title's render-phase hook is installed.
 pub fn enable_late_drawn() {
     make::drawn::enable();
+}
+
+/// How many of `max` threads compiling host pipelines may compile at once
+/// with the commit memory free now: for an offline warm of the cache.
+pub fn compile_slots(max: usize) -> usize {
+    make::compile_slots_now(max)
 }
 
 /// Before the host device is made (`blobs::prepare_host`).

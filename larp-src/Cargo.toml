@@ -21,6 +21,8 @@ larp-formats = { path = "crates/larp-formats" }
 larp-pipeline = { path = "crates/larp-pipeline" }
 larp-game = { path = "crates/larp-game" }
 larp-tracy = { path = "crates/larp-tracy" }
+larp-deflate = { path = "crates/larp-deflate" }
+larp-opus = { path = "crates/larp-opus" }
 
 # External crates
 anyhow = "1.0.104"
@@ -41,6 +43,9 @@ zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
 walkdir = "2.5.1"
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
 opus-pure = "0.2.4"
+# The `larp` binary's global allocator (MIT; Microsoft's mimalloc, built from
+# source with the host compiler, no malloc override).
+mimalloc = { version = "0.1.52", default-features = false }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
@@ -67,7 +72,7 @@ opt-level = 2
 debug = "line-tables-only"
 # Across crates: every title call enters `larp-hle` and crosses into
 # `larp-gpu`, and without this nothing is inlined over that line.
-lto = "thin"
+lto = "fat"
 # One unit per crate: the optimizer sees whole crates (as Thanos-Larp's
 # release does), at the cost of a slower release build.
 codegen-units = 1

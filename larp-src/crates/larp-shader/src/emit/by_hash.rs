@@ -337,6 +337,14 @@ const ORDERED_VIEWS: &[u64] = include!("by_hash/ordered_views.rs");
 /// the driver refuses: with the entries.
 const EXCHANGED_ADDS: &[u64] = include!("by_hash/exchanged_adds.rs");
 
+/// Programs whose scalar buffer reads (`s_buffer_load_dword*`) of a table's SRV at an offset
+/// the code computes must stop at the title's view (`Lower::smem`): each such entry is taken
+/// as a slot alone (`HostShader::slot_views`), so the host binds a raw view with the title's
+/// bounds and D3D12 gives zero past it, as the console's range check does. Elsewhere the
+/// entry may be served from the whole-heap view (`BYTES_IN_HEAP`), which keeps the view's
+/// start but not its end. What the program reads past its view: with the entries.
+const BOUNDED_SCALAR_READS: &[u64] = include!("by_hash/bounded_scalar_reads.rs");
+
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {
@@ -356,6 +364,8 @@ pub(super) struct Lowering {
     pub ordered_views: bool,
     /// [`EXCHANGED_ADDS`].
     pub exchanged_adds: bool,
+    /// [`BOUNDED_SCALAR_READS`].
+    pub bounded_scalar_reads: bool,
 }
 
 /// The lowering details of the program in `c`.
@@ -373,6 +383,7 @@ fn lowering_of(h: u64) -> Lowering {
         own_barriers: OWN_BARRIERS.iter().find(|e| e.0 == h).map(|e| e.1),
         ordered_views: ORDERED_VIEWS.contains(&h),
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
+        bounded_scalar_reads: BOUNDED_SCALAR_READS.contains(&h),
     }
 }
 
@@ -388,6 +399,7 @@ thread_local! {
             own_barriers: None,
             ordered_views: false,
             exchanged_adds: false,
+            bounded_scalar_reads: false,
         }) };
 }
 
@@ -557,8 +569,10 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     // the lowering lists
     let l = lowering_of(h);
     if l != Lowering::default() {
-        let Lowering { alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds } =
-            l;
+        let Lowering {
+            alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
+            bounded_scalar_reads,
+        } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
             f.bool(on);
@@ -572,6 +586,11 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         }
         f.bool(ordered_views);
         f.bool(exchanged_adds);
+        // Only when on, so that the digest of every program the list does not name stays
+        // as it was.
+        if bounded_scalar_reads {
+            f.u64(9);
+        }
         any = true;
     }
     if idle_lds_reads_of(h) {
@@ -678,5 +697,16 @@ mod tests {
             assert!(!NO_VIGNETTE[..i].iter().any(|c| (c.len, c.fnv) == (r.len, r.fnv)));
         }
         assert_eq!(NO_VIGNETTE.len(), 12);
+    }
+
+    /// The decoration blur's two programs, and no other, read their table's SRV with bounds.
+    #[test]
+    fn bounded_scalar_reads_name_the_decoration_blur_only() {
+        for h in [0xfd67_a8f1_ed9d_bd52, 0x99c7_7b68_6a2d_332c] {
+            let on = Lowering { bounded_scalar_reads: true, ..Lowering::default() };
+            assert_eq!(lowering_of(h), on, "{h:016x}");
+        }
+        assert!(!lowering_of(0xfd67_a8f1_ed9d_bd53).bounded_scalar_reads);
+        assert_eq!(BOUNDED_SCALAR_READS.len(), 2);
     }
 }

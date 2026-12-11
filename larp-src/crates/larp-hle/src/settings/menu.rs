@@ -102,6 +102,8 @@ const ROWS: &[(Tab, &str, &str, &str)] = &[
      "THE CAMERA'S FIELD OF VIEW AS A PERCENT OF THE GAME'S OWN (100% IS NATIVE), ON FOOT AND DRIVING. CONFLICTS WITH WORLDSMITHS FOV SLIDER. FROM WORLDSMITH BY WORLDSMITHH. TAKES EFFECT AT ONCE."),
     (Tab::Controls, "kiroshi_zoom", "KIROSHI OPTICS ZOOM",
      "ON: HOLD L2/LT AND PRESS THE D-PAD UP TO ZOOM IN, DOWN TO ZOOM OUT (1.5X, 2.5X, 4X, 6X); LET GO OF L2/LT TO RETURN. THE RIGHT STICK AIMS A LITTLE SLOWER WHILE ZOOMED (NO SLOWER PAST THE SECOND STEP, 2.5X), AND THE GAME IS NOT GIVEN THOSE TWO D-PAD PRESSES WHILE L2/LT IS HELD. THE IDEA IS FROM THE KIROSHI OPTICS OF CYBERPUNK 2077 BY CD PROJEKT RED. TAKES EFFECT AT ONCE."),
+    (Tab::Controls, "kiroshi_zoom_detail", "ZOOM PERFORMANCE",
+     "ON: WHILE KIROSHI OPTICS ZOOM IS ZOOMED IN, THE OBJECT DETAIL DISTANCE IS LOWERED, MORE AT EACH STEP (TO ABOUT 0.8, 0.65, 0.5 AND 0.4 OF YOUR SETTING), FOR BETTER FRAME RATES. DISTANT OBJECTS LOOK LESS DETAILED THROUGH THE ZOOM. TAKES EFFECT AT ONCE."),
     (Tab::Controls, "full_ads", "FULL ADS IN FIRST PERSON",
      "ON: HOLDING L2/LT IN FIRST PERSON GOES STRAIGHT DOWN THE SIGHTS; THE RIGHT STICK CLICK THAT DOES IT IS PRESSED FOR YOU, ONCE EACH TIME YOU AIM. THE GAME GETS THAT CLICK WHENEVER L2/LT IS HELD IN FIRST PERSON, IN A VEHICLE TOO. CONTROLLER ONLY. TAKES EFFECT AT ONCE."),
     (Tab::Controls, "first_person", "FIRST-PERSON VIEW BUTTON",
@@ -116,6 +118,8 @@ const ROWS: &[(Tab, &str, &str, &str)] = &[
      "DLSS (RTX) OR FSR 4 (AMD): THE GAME DRAWS A SMALLER PICTURE THAT IS UPSCALED. QUALITY LOOKS BEST, PERFORMANCE IS FASTER."),
     (Tab::Display, "upscaler_sharpening", "SHARPEN AMOUNT",
      "SHARPENS THE UPSCALED PICTURE: FSR'S OWN UNDER FSR, NIS UNDER DLSS. HIGHER IS SHARPER. ONLY WITH DLSS OR FSR ON."),
+    (Tab::Display, "color_lut", "COLOR LUT",
+     "A COLOUR GRADE ON THE 3D PICTURE, NOT THE HUD. AGX-HDR1000 SHIPS WITH THE GAME. .CUBE FILES IN BIN\\LUTS: .LOG.PQ (HDR10 OUT), .LOG, .DI (DAVINCI), .RAW AND PLAIN ONES (SEE LUTS\\README.TXT). THEY NEED HDR ON, AND THE HUD THEN APPEARS IN SDR. LOG-C3 SENDS THE LOG CODE VALUES THEMSELVES, SO AN HDR SCREENSHOT HOLDS THE EXACT LOG FOR GRADING."),
     (Tab::Display, "reflex", "NVIDIA REFLEX",
      "CUTS INPUT LAG BY PACING CPU SUBMISSION TO THE GPU AND BYPASSING EXTRA FRAME QUEUEING. HELPS GPU-BOUND PLAY, RAY TRACING AND FRAME GEN. BOOST KEEPS GPU CLOCKS UP."),
     (Tab::Display, "frame_rate", "FRAME RATE CAP",
@@ -311,11 +315,11 @@ fn items() -> &'static [Item] {
 
 /// DISPLAY's rows in order.
 const DISPLAY_ORDER: &[&str] = &[
-    "resolution", "aspect_ratio", "fullscreen", "hdr", "upscaler", "upscaler_mode", "upscaler_sharpening",
+    "resolution", "aspect_ratio", "fullscreen", "hdr", "color_lut", "upscaler", "upscaler_mode", "upscaler_sharpening",
     "frame_rate", "reflex", "frame_generation", "frame_generator",
 ];
 /// CONTROLS' rows in order.
-const CONTROLS_ORDER: &[&str] = &["raw_mouse_input", "mouse_smoothing", "mouse_sensitivity", "button_prompts", "first_person", "full_ads", "kiroshi_zoom", KEY_BINDINGS];
+const CONTROLS_ORDER: &[&str] = &["raw_mouse_input", "mouse_smoothing", "mouse_sensitivity", "button_prompts", "first_person", "full_ads", "kiroshi_zoom", "kiroshi_zoom_detail", KEY_BINDINGS];
 /// The installers at the foot of ADVANCED GRAPHICS SETTINGS (not options of the file).
 #[rustfmt::skip]
 const INSTALLERS: &[(&str, &str, &str)] = &[

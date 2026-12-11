@@ -31,6 +31,7 @@
 //! EXPRESS OR IMPLIED.
 
 /// A swizzle mode, by its hardware number (addrlib's `ADDR_SW_*` order).
+use std::sync::atomic::{AtomicUsize, Ordering};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Swizzle(pub u32);
 
@@ -773,39 +774,124 @@ impl Layout {
                 * u64::from(m.rows)
                 * u64::from(self.block[2])
                 * n as u64;
-            for z in 0..depth {
+            // One element row `y` of depth slice `z`, into or out of `dst`,
+            // whose first byte is linear offset `dst_at` (0: all of it).
+            let copy_row = |src: &[u8], dst: &mut [u8], dst_at: usize, z: u32, y: u32| {
                 let (s, inner) = self.split(first + z);
                 let base = if self.thick {
                     m.offset + u64::from(s) * slab
                 } else {
                     u64::from(s) * self.slice_size + m.offset
                 };
-                for y in 0..m.height {
-                    let linear_row = z as usize * depth_pitch + y as usize * row_pitch;
-                    let tiled_row = (base + self.row(m, y, inner)) as usize;
-                    match chunk_size {
-                        Some(8) if tiled_row.is_multiple_of(8) => {
-                            copy_runs::<8, DETILE>(src, dst, body, tiled_row, linear_row)
-                        }
-                        Some(16) if tiled_row.is_multiple_of(16) => {
-                            copy_runs::<16, DETILE>(src, dst, body, tiled_row, linear_row)
-                        }
-                        Some(32) if tiled_row.is_multiple_of(32) => {
-                            copy_runs::<32, DETILE>(src, dst, body, tiled_row, linear_row)
-                        }
-                        Some(64) if tiled_row.is_multiple_of(64) => {
-                            copy_runs::<64, DETILE>(src, dst, body, tiled_row, linear_row)
-                        }
-                        Some(128) if tiled_row.is_multiple_of(128) => {
-                            copy_runs::<128, DETILE>(src, dst, body, tiled_row, linear_row)
-                        }
-                        _ => copy_runs::<0, DETILE>(src, dst, body, tiled_row, linear_row),
+                let linear_row = z as usize * depth_pitch + y as usize * row_pitch - dst_at;
+                let tiled_row = (base + self.row(m, y, inner)) as usize;
+                match chunk_size {
+                    Some(8) if tiled_row.is_multiple_of(8) => {
+                        copy_runs::<8, DETILE>(src, dst, body, tiled_row, linear_row)
                     }
-                    copy_runs::<0, DETILE>(src, dst, last, tiled_row, linear_row);
+                    Some(16) if tiled_row.is_multiple_of(16) => {
+                        copy_runs::<16, DETILE>(src, dst, body, tiled_row, linear_row)
+                    }
+                    Some(32) if tiled_row.is_multiple_of(32) => {
+                        copy_runs::<32, DETILE>(src, dst, body, tiled_row, linear_row)
+                    }
+                    Some(64) if tiled_row.is_multiple_of(64) => {
+                        copy_runs::<64, DETILE>(src, dst, body, tiled_row, linear_row)
+                    }
+                    Some(128) if tiled_row.is_multiple_of(128) => {
+                        copy_runs::<128, DETILE>(src, dst, body, tiled_row, linear_row)
+                    }
+                    _ => copy_runs::<0, DETILE>(src, dst, body, tiled_row, linear_row),
                 }
+                copy_runs::<0, DETILE>(src, dst, last, tiled_row, linear_row);
+            };
+
+            // Large (>= 16 MiB) detiles are split into bands of rows over a
+            // few threads (`larpcity/larp#3635`, by way of VODKA).
+            const PARALLEL_MIN_BYTES: usize = 16 << 20;
+            let height = m.height as usize;
+            let units = depth as usize * height;
+            let unit_at = |u: usize| (u / height) * depth_pitch + (u % height) * row_pitch;
+            let total = units * bytes;
+            let ordered = depth == 1 || depth_pitch >= (height - 1) * row_pitch + bytes;
+            let wanted = if DETILE && ordered && units >= 8 && total >= PARALLEL_MIN_BYTES {
+                std::thread::available_parallelism()
+                    .map_or(1, |n| n.get())
+                    .min(4)
+                    .min(total / (2 << 20))
+                    .min(units)
+            } else {
+                1
+            };
+            let helpers = Helpers::take(&DETILE_HELPERS_BUSY, wanted.saturating_sub(1));
+            let workers = 1 + helpers.0;
+            if workers <= 1 {
+                for u in 0..units {
+                    copy_row(src, dst, 0, (u / height) as u32, (u % height) as u32);
+                }
+                return;
             }
+            let per_band = units.div_ceil(workers);
+            let copy_row = &copy_row;
+            std::thread::scope(|scope| {
+                let mut rest = &mut dst[..need];
+                let mut at = 0usize;
+                let mut u0 = 0usize;
+                while u0 < units {
+                    let u1 = (u0 + per_band).min(units);
+                    let band_end = if u1 < units { unit_at(u1) } else { need };
+                    let (band, tail) = std::mem::take(&mut rest).split_at_mut(band_end - at);
+                    rest = tail;
+                    let band_start = at;
+                    at = band_end;
+                    let mut run = move || {
+                        for u in u0..u1 {
+                            copy_row(src, band, band_start, (u / height) as u32, (u % height) as u32);
+                        }
+                    };
+                    if u1 < units {
+                        scope.spawn(run);
+                    } else {
+                        run();
+                    }
+                    u0 = u1;
+                }
+            });
         });
         Ok(())
+    }
+}
+
+/// Process-wide budget of helper threads across concurrent large detiles.
+const DETILE_HELPERS: usize = 3;
+static DETILE_HELPERS_BUSY: AtomicUsize = AtomicUsize::new(0);
+
+struct Helpers<'a>(usize, &'a AtomicUsize);
+
+impl<'a> Helpers<'a> {
+    fn take(busy: &'a AtomicUsize, want: usize) -> Self {
+        if want == 0 {
+            return Helpers(0, busy);
+        }
+        let mut now = busy.load(Ordering::Relaxed);
+        loop {
+            let n = want.min(DETILE_HELPERS.saturating_sub(now));
+            if n == 0 {
+                return Helpers(0, busy);
+            }
+            match busy.compare_exchange_weak(now, now + n, Ordering::AcqRel, Ordering::Relaxed) {
+                Ok(_) => return Helpers(n, busy),
+                Err(seen) => now = seen,
+            }
+        }
+    }
+}
+
+impl Drop for Helpers<'_> {
+    fn drop(&mut self) {
+        if self.0 > 0 {
+            self.1.fetch_sub(self.0, Ordering::AcqRel);
+        }
     }
 }
 
@@ -1097,5 +1183,174 @@ mod tests {
             layout.detile(&tiled, 0, 0, &mut round, row_pitch, depth_pitch).unwrap();
             assert_eq!(round, linear);
         }
+    }
+
+    fn verify_roundtrip(desc: Desc, mip: u32, slice: u32, extra_pitch: usize) {
+        verify_roundtrip_after(desc, mip, slice, extra_pitch, &|| {});
+    }
+
+    fn verify_roundtrip_after(
+        desc: Desc,
+        mip: u32,
+        slice: u32,
+        extra_pitch: usize,
+        ready: &dyn Fn(),
+    ) {
+        let layout = Layout::new(&desc).expect("valid layout");
+        let m = &layout.mips[mip as usize];
+        let n = desc.element_bytes as usize;
+        let row_bytes = m.width as usize * n;
+        let row_pitch = row_bytes + extra_pitch;
+        let depth_pitch = row_pitch * m.height as usize;
+
+        let mut tiled = vec![0u8; layout.size as usize];
+        for (i, b) in tiled.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(131) ^ (i >> 7)) & 0xFF) as u8;
+        }
+        let mut linear = vec![0xAAu8; depth_pitch * m.depth as usize];
+        ready();
+        layout
+            .detile(&tiled, mip, slice, &mut linear, row_pitch, depth_pitch)
+            .expect("detile");
+
+        let step_x = (m.width / 17).max(1);
+        let step_y = (m.height / 17).max(1);
+        for z in 0..m.depth {
+            let z_coord = if desc.dimension == Dimension::Tex3d {
+                z
+            } else {
+                slice
+            };
+            for y in (0..m.height).step_by(step_y as usize) {
+                for x in (0..m.width).step_by(step_x as usize) {
+                    let off = layout.offset(mip, x, y, z_coord).unwrap() as usize;
+                    let lin = z as usize * depth_pitch + y as usize * row_pitch + x as usize * n;
+                    assert_eq!(&linear[lin..lin + n], &tiled[off..off + n]);
+                }
+            }
+        }
+
+        let mut retiled = vec![0u8; layout.size as usize];
+        layout
+            .tile(&mut retiled, mip, slice, &linear, row_pitch, depth_pitch)
+            .expect("tile");
+        let mut redetiled = vec![0x55u8; depth_pitch * m.depth as usize];
+        layout
+            .detile(&retiled, mip, slice, &mut redetiled, row_pitch, depth_pitch)
+            .expect("re-detile");
+        for z in 0..m.depth as usize {
+            for y in 0..m.height as usize {
+                let off = z * depth_pitch + y * row_pitch;
+                assert_eq!(
+                    &redetiled[off..off + row_bytes],
+                    &linear[off..off + row_bytes]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn detile_of_a_large_mip_bands_its_tile_rows() {
+        for extra_pitch in [0, 64] {
+            verify_roundtrip(
+                Desc {
+                    dimension: Dimension::Tex2d,
+                    width: 2048,
+                    height: 2048,
+                    depth: 1,
+                    mips: 1,
+                    element_bytes: 4,
+                    block: 1,
+                    samples: 1,
+                    swizzle: Swizzle::SW_64KB_S,
+                },
+                0,
+                0,
+                extra_pitch,
+            );
+        }
+    }
+
+    #[test]
+    fn detile_of_a_3d_mip_bands_rows_across_its_slices() {
+        for extra_pitch in [0, 64] {
+            verify_roundtrip(
+                Desc {
+                    dimension: Dimension::Tex3d,
+                    width: 256,
+                    height: 256,
+                    depth: 64,
+                    mips: 1,
+                    element_bytes: 4,
+                    block: 1,
+                    samples: 1,
+                    swizzle: Swizzle::SW_64KB_S,
+                },
+                0,
+                0,
+                extra_pitch,
+            );
+        }
+    }
+
+    #[test]
+    fn detile_helpers_are_bounded_across_callers() {
+        let busy = AtomicUsize::new(0);
+        let a = Helpers::take(&busy, 3);
+        assert_eq!(a.0, 3);
+        let b = Helpers::take(&busy, 3);
+        assert_eq!(b.0, 0);
+        drop(a);
+        let c = Helpers::take(&busy, 2);
+        let d = Helpers::take(&busy, 3);
+        assert_eq!((c.0, d.0), (2, 1));
+        drop((b, c, d));
+        assert_eq!(busy.load(Ordering::SeqCst), 0);
+
+        let peak = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    for _ in 0..2000 {
+                        let h = Helpers::take(&busy, 3);
+                        peak.fetch_max(busy.load(Ordering::SeqCst), Ordering::SeqCst);
+                        drop(h);
+                    }
+                });
+            }
+        });
+        assert!(peak.load(Ordering::SeqCst) <= DETILE_HELPERS);
+        assert_eq!(busy.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn large_detiles_at_once_share_the_helpers() {
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|s| {
+            for extra_pitch in [0, 64, 0, 64] {
+                let start = &start;
+                s.spawn(move || {
+                    verify_roundtrip_after(
+                        Desc {
+                            dimension: Dimension::Tex2d,
+                            width: 2048,
+                            height: 2048,
+                            depth: 1,
+                            mips: 1,
+                            element_bytes: 4,
+                            block: 1,
+                            samples: 1,
+                            swizzle: Swizzle::SW_64KB_S,
+                        },
+                        0,
+                        0,
+                        extra_pitch,
+                        &|| {
+                            start.wait();
+                        },
+                    );
+                });
+            }
+        });
     }
 }

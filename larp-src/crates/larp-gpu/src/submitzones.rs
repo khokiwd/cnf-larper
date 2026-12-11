@@ -1,5 +1,6 @@
-//! The submit path's zones in the profiler (builds that are its client,
-//! `larp_tracy::ON`; nothing otherwise): the title's queue calls and
+//! The submit path's places, timed in every build for the F3 panel's
+//! phases ([`SPENT`], after Darner's `submitzones`), and its zones in the
+//! profiler (builds that are its client, `larp_tracy::ON`): the title's queue calls and
 //! present, the frame event wait, the layer's places around a submission
 //! ([`enter`]), the stages of a submission one after another inside it
 //! ([`submission`], [`to`]), and the waits and host calls inside those
@@ -13,9 +14,11 @@
 //! A reader of the trace finds the frames by "the title's present".
 
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 use larp_tracy::Zone;
 
-/// A place or stage that has a zone.
+/// A place or stage that has a zone, and its time in [`SPENT`].
 #[derive(Clone, Copy)]
 pub(crate) enum Place {
     // `Host::submit`, stage by stage.
@@ -70,6 +73,77 @@ pub(crate) enum Place {
     Wait,
     /// The frame event wait (`frame::wait`, sleeping to the tick).
     FrameWait,
+}
+
+/// How many places there are.
+pub(crate) const PLACES: usize = Place::FrameWait as usize + 1;
+/// Threads timed apart; the last slot holds every thread past the others.
+pub(crate) const SLOTS: usize = 32;
+
+/// Nanoseconds spent in each place and stage since the start, per thread
+/// ([`slot`]): a place entered inside a stage pauses the stage until it ends.
+static SPENT: [[AtomicU64; PLACES]; SLOTS] = [const { [const { AtomicU64::new(0) }; PLACES] }; SLOTS];
+
+/// This thread's slot of [`SPENT`].
+fn slot() -> usize {
+    static TAKEN: AtomicU64 = AtomicU64::new(0);
+    thread_local! {
+        static SLOT: usize = (TAKEN.fetch_add(1, Ordering::Relaxed) as usize).min(SLOTS - 1);
+    }
+    SLOT.with(|s| *s)
+}
+
+/// [`SPENT`] now, by slot and place.
+pub(crate) fn spent_now() -> [[u64; PLACES]; SLOTS] {
+    std::array::from_fn(|t| std::array::from_fn(|p| SPENT[t][p].load(Ordering::Relaxed)))
+}
+
+thread_local! {
+    /// The places this thread is in, innermost last, each with when its time
+    /// last began.
+    static TIMED: RefCell<Vec<(Place, Instant)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Adds the innermost place's time up to `now`.
+fn count_top(stack: &mut [(Place, Instant)], now: Instant) {
+    if let Some((place, since)) = stack.last_mut() {
+        SPENT[slot()][*place as usize].fetch_add(now.duration_since(*since).as_nanos() as u64, Ordering::Relaxed);
+        *since = now;
+    }
+}
+
+/// Times `place` from now, inside what the thread is in.
+fn time_enter(place: Place) {
+    let now = Instant::now();
+    TIMED.with(|t| {
+        let mut t = t.borrow_mut();
+        count_top(&mut t, now);
+        t.push((place, now));
+    });
+}
+
+/// Ends the innermost place's time; the one it was inside goes on.
+fn time_leave() {
+    let now = Instant::now();
+    TIMED.with(|t| {
+        let mut t = t.borrow_mut();
+        count_top(&mut t, now);
+        t.pop();
+        if let Some((_, since)) = t.last_mut() {
+            *since = now;
+        }
+    });
+}
+
+/// The innermost place becomes `place` (the next stage).
+fn time_to(place: Place) {
+    TIMED.with(|t| {
+        let mut t = t.borrow_mut();
+        count_top(&mut t, Instant::now());
+        if let Some(top) = t.last_mut() {
+            top.0 = place;
+        }
+    });
 }
 
 /// A wait or host call inside a place ([`within`]).
@@ -133,6 +207,7 @@ pub(crate) struct Opened {
 
 /// In `place` until the guard goes.
 pub(crate) fn enter(place: Place) -> Opened {
+    time_enter(place);
     if !larp_tracy::ON {
         return Opened { zone: None, outer: None };
     }
@@ -143,6 +218,7 @@ pub(crate) fn enter(place: Place) -> Opened {
 
 /// `Host::submit` until the guard goes: its first stage is the lock.
 pub(crate) fn submission() -> Opened {
+    time_enter(Place::Lock);
     if !larp_tracy::ON {
         return Opened { zone: None, outer: None };
     }
@@ -153,6 +229,7 @@ pub(crate) fn submission() -> Opened {
 
 impl Drop for Opened {
     fn drop(&mut self) {
+        time_leave();
         if !larp_tracy::ON {
             return;
         }
@@ -167,6 +244,7 @@ impl Drop for Opened {
 
 /// The next stage of a submission (or the next part of a place).
 pub(crate) fn to(place: Place) {
+    time_to(place);
     if !larp_tracy::ON {
         return;
     }
@@ -192,4 +270,35 @@ pub(crate) fn within(kind: Kind) -> Zone {
 pub(crate) fn host<R>(f: impl FnOnce() -> R) -> R {
     let _host = within(Kind::Host);
     f()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A stage's time goes to it until the next stage; a place entered
+    /// inside it pauses it and counts on its own.
+    #[test]
+    fn stages_and_places_inside_them_are_timed_apart() {
+        let spent = |place: Place| SPENT[slot()][place as usize].load(Ordering::Relaxed);
+        let wait = || std::thread::sleep(std::time::Duration::from_millis(20));
+        let before = [Place::Lock, Place::Steps, Place::Land].map(spent);
+        {
+            let _submission = submission();
+            wait();
+            to(Place::Steps);
+            wait();
+            {
+                let _inside = enter(Place::Land);
+                wait();
+            }
+            wait();
+        }
+        let after = [Place::Lock, Place::Steps, Place::Land].map(spent);
+        let ms = |i: usize| (after[i] - before[i]) / 1_000_000;
+        assert!(ms(0) >= 19 && ms(0) < 200, "lock {}", ms(0));
+        assert!(ms(1) >= 38 && ms(1) < 300, "steps {}", ms(1));
+        assert!(ms(2) >= 19 && ms(2) < 200, "land {}", ms(2));
+        assert!(TIMED.with(|t| t.borrow().is_empty()));
+    }
 }

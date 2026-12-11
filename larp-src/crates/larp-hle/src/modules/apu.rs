@@ -15,7 +15,6 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::Mutex;
 
-use opus_pure::OpusDecoder;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
 
@@ -54,6 +53,59 @@ const RESET_DECODER: u32 = 4;
 const DEINTERLEAVED_INPUT: u32 = 2;
 const DEINTERLEAVED_OUTPUT: u32 = 4;
 const RESULT_EVENT: u32 = 8;
+
+/// libopus 1.5.2 (the default), or the pure-Rust decoder with
+/// `LARP_OPUS=pure`.
+enum OpusDecoder {
+    Lib(larp_opus::Decoder),
+    Pure(opus_pure::OpusDecoder),
+}
+
+fn use_libopus() -> bool {
+    static USE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *USE.get_or_init(|| {
+        let on = !matches!(std::env::var("LARP_OPUS").as_deref().map(str::trim), Ok("pure" | "opus-pure" | "0"));
+        if on {
+            tracing::info!("audio decoder: Opus packets decoded with libopus 1.5.2 (LARP_OPUS=pure for opus-pure)");
+        }
+        on
+    })
+}
+
+impl OpusDecoder {
+    fn new(rate: u32, channels: usize) -> Result<Self, String> {
+        if use_libopus() {
+            larp_opus::Decoder::new(rate, channels).map(Self::Lib).map_err(|e| format!("libopus {}", e.0))
+        } else {
+            opus_pure::OpusDecoder::new(rate as i32, channels).map(Self::Pure).map_err(|e| format!("{e:?}"))
+        }
+    }
+
+    fn channels(&self) -> usize {
+        match self {
+            Self::Lib(d) => d.channels(),
+            Self::Pure(d) => d.channels(),
+        }
+    }
+
+    fn reset_state(&mut self) {
+        match self {
+            Self::Lib(d) => {
+                let _ = d.reset_state();
+            }
+            Self::Pure(d) => {
+                let _ = d.reset_state();
+            }
+        }
+    }
+
+    fn decode(&mut self, packet: &[u8], max_frames: usize, pcm: &mut [f32]) -> Result<usize, String> {
+        match self {
+            Self::Lib(d) => d.decode(packet, max_frames, pcm).map_err(|e| format!("libopus {}", e.0)),
+            Self::Pure(d) => d.decode(packet, max_frames, pcm).map_err(|e| format!("{e:?}")),
+        }
+    }
+}
 
 /// The longest Opus packet duration at 48 kHz (120 ms).
 const MAX_FRAMES: usize = 5760;
@@ -439,7 +491,7 @@ impl Stream {
     /// converter at `start_pitch`, their memory kept.
     fn restart(&mut self, start_pitch: f32) {
         if let Some(d) = &mut self.decoder {
-            let _ = d.reset_state();
+            d.reset_state();
         }
         if let Some(c) = &mut self.converter {
             c.restart(start_pitch);
@@ -450,7 +502,7 @@ impl Stream {
     /// `XApuCommandOptions::Decoder` the decoder only.
     fn reset(&mut self, decoder_only: bool) {
         if let Some(d) = &mut self.decoder {
-            let _ = d.reset_state();
+            d.reset_state();
         }
         if let Some(c) = &mut self.converter
             && !decoder_only

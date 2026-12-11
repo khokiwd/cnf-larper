@@ -780,6 +780,12 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
     }
 }
 
+/// Whether a buffer object goes up once for a submission (`Host::submit`).
+fn upload_once() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_UPLOAD_ONCE").is_ok_and(|v| v.trim() == "0"))
+}
+
 /// Once a second, before a submission starts: lets go of what nothing
 /// names any more (copies of windows of title memory).
 fn sweep() {
@@ -2035,6 +2041,7 @@ fn create() -> windows::core::Result<Host> {
         // The default card, or a discrete one where the default cannot run
         // the host or is integrated (`LARP_D3D12_ADAPTER` names another).
         let device = host_device()?;
+        crate::background::at_device(&device);
         // The card's maker and wave size, before any translation.
         crate::vendor::at_device(&device);
         // Before Streamline, built-in passes, or title pipelines create static samplers.
@@ -9932,6 +9939,11 @@ impl Host {
         // close that would send them up has not come or comes later. Its
         // bytes as they are now go up ahead of this submission, as the
         // console's GPU reads them when the list runs.
+        // `LARP_UPLOAD_ONCE` (on unless `0`; from SomeRandomGame): an object
+        // that several of the submission's lists used goes up once. Each of
+        // those uploads is ahead of all the lists and reads the same title
+        // memory.
+        let mut gone_up: Option<FastSet<usize>> = (upload_once() && runs.len() > 1).then(Default::default);
         for l in runs.iter() {
             // Diagnostics: the list's uses of textures against the title's
             // barriers, in the order of submission.
@@ -9939,6 +9951,9 @@ impl Host {
             crate::barriers::submitted(l);
             let used = l.take_open_uses();
             for object in used.iter().filter(|o| o.in_class()) {
+                if gone_up.as_mut().is_some_and(|up| !up.insert(std::sync::Arc::as_ptr(object) as usize)) {
+                    continue;
+                }
                 crate::bufobj::lock_event(object);
                 if matches!(crate::shadow::object_written(object), crate::bufobj::Closed::Sent) {
                     crate::bufobj::sent_at_submission(object.len as u64);
@@ -11860,16 +11875,17 @@ impl HostList {
         self.deferred().copies_held.contains_key(&(std::sync::Arc::as_ptr(shadow) as usize))
     }
 
-    /// Keeps `object` alive until the list is reset.
-    pub(crate) fn keep(&self, object: &impl Interface) {
+    /// Keeps `object` alive until the list is reset. True at the list's first
+    /// keep of it.
+    pub(crate) fn keep(&self, object: &impl Interface) -> bool {
         let mut deferred = self.deferred();
         // Once per list: a pipeline and its root signature are named at
         // every change of pipeline, and one hold keeps them.
-        if deferred.kept_ids.insert(object.as_raw() as usize)
-            && let Ok(object) = object.cast::<windows::core::IUnknown>()
-        {
+        let first = deferred.kept_ids.insert(object.as_raw() as usize);
+        if first && let Ok(object) = object.cast::<windows::core::IUnknown>() {
             deferred.kept.push(object);
         }
+        first
     }
 
     #[cfg(test)]
@@ -12775,8 +12791,9 @@ pub(crate) fn on_wine() -> bool {
 }
 
 /// Copies host memory into title memory after a submission (what shaders
-/// wrote), leaving pages that are not mapped alone.
-pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) {
+/// wrote), leaving pages that are not mapped alone. Whether every byte was
+/// written: if not, a 4 KiB piece or more was not (others may have been).
+pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) -> bool {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     // Under Wine, writes into our own process (`NtWriteVirtualMemory`,
@@ -12810,17 +12827,20 @@ pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) {
     // (timed with `crate::vmcalls` in diagnostics builds)
     let write = |at: usize, n: usize| crate::vmcalls::timed(|| write(at, n), |_| crate::vmcalls::Vm::Write);
     if len == 0 || write(dst as usize, len) {
-        return;
+        return true;
     }
+    let mut all = true;
     for_pieces(dst as usize, len, 64 << 10, |at, n| {
         if !write(at, n) {
             for_pieces(at, n, 4 << 10, |at, n| {
                 if !write(at, n) {
+                    all = false;
                     crate::shadow::race(7, || format!("our write into title memory at {at:#x}+{n:#x} failed"));
                 }
             });
         }
     });
+    all
 }
 
 /// Calls `f` with the pieces of `[start, start + len)` cut at multiples of
@@ -13211,6 +13231,7 @@ impl Meter {
             self.copy_stats_frames += 1;
         }
         self.plots.frame();
+        crate::list::thin_frame(now);
         crate::overlay::perf::frame();
         crate::cardzones::frame();
         crate::copyslab::frame();
@@ -13485,11 +13506,15 @@ impl Meter {
                 du2 = crate::resource::DEPTH_UNORDERED[2].load(Ordering::Relaxed),
                 du3 = crate::resource::DEPTH_UNORDERED[3].load(Ordering::Relaxed),
             );
+            let queue_sent = crate::queues::take_sent();
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} ms preparing: copies {copy_ms:.1} ms {copy_mb:.1} MB; {gpu:.1} ms \
                  on the GPU; {back_ms:.1} ms copying back {back_mb:.1} MB), {draws:.0} draws/frame; dropped per frame: \
-                 {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions",
+                 {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions; title list submissions per frame: {graphics_sent:.1} graphics, \
+                 {compute_sent:.1} compute",
                 making = crate::pipeline::making(),
+                graphics_sent = queue_sent[0] as f64 / frames,
+                compute_sent = queue_sent[1] as f64 / frames,
             );
             crate::cardzones::report();
             crate::copyslab::report();
@@ -13603,6 +13628,7 @@ impl Host {
         // exposure adjustment is active; otherwise it is drawn through `planes`.
         let whole = own == (width, height)
             && !crate::planes::exposure_active()
+            && !crate::planes::graded()
             && crate::planes::aspect_viewport([width, height]).is_none();
         if !over.is_empty() {
             static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -13802,6 +13828,7 @@ impl Host {
                     crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
                 }
                 let result = p.swap_chain.Present(0, present_flags());
+                self.mark_present_queue();
                 presented(result);
                 if streamline && result.is_ok() {
                     crate::slfg::after_present(&p.swap_chain);
@@ -13818,6 +13845,16 @@ impl Host {
             #[cfg(not(feature = "diagnostics"))]
             Some(false)
         }
+    }
+
+    /// Right after a present: a submission of nothing on the graphics
+    /// queue. OBS's game capture copies the picture on the direct queue it
+    /// sees submit first after a present. The host queue of the title's
+    /// compute queues is a direct one too, and a copy made there does not
+    /// wait for the picture.
+    pub(crate) fn mark_present_queue(&self) {
+        // SAFETY: our queue, given no lists.
+        unsafe { self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[]) };
     }
 
     fn presenter(
@@ -14609,6 +14646,63 @@ impl Host {
         let buffer = self.uav_buffer_from(&heap, 0, size)?;
         note_buffer("unordered access, over a heap of its own", &buffer, size);
         Some((buffer, heap))
+    }
+
+    /// [`Host::uav_buffer_in_heap`] with the heap in card memory the CPU
+    /// maps (a GPU upload heap: Windows 11 24H2 or later with a large BAR),
+    /// and the buffer's first byte as mapped. `None` where the host has no
+    /// such heaps, they are turned off, or one this size cannot be made.
+    pub(crate) fn uav_buffer_in_mapped_heap(
+        &self,
+        pool: Pool,
+        size: u64,
+    ) -> Option<(ID3D12Resource, ID3D12Heap, *mut u8)> {
+        if !crate::hostcaps::cpu_visible_vram_enabled() || crate::hostcaps::pretend_pascal() {
+            return None;
+        }
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+        // SAFETY: a plain query into a struct of its size.
+        let asked = unsafe {
+            self.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS16,
+                (&raw mut options).cast(),
+                size_of_val(&options) as u32,
+            )
+        };
+        if asked.is_err() || !options.GPUUploadHeapSupported.as_bool() {
+            return None;
+        }
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: size.max(1),
+            Properties: D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_GPU_UPLOAD,
+                ..Default::default()
+            },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain creation.
+        let made = unsafe { self.device.CreateHeap(&desc, &mut heap) };
+        let Some(heap) = made.ok().and(heap) else {
+            tracing::warn!(size, "host buffers: no mapped heap in the card's memory; the copy queue feeds instead");
+            return None;
+        };
+        let buffer = self.uav_buffer_from(&heap, 0, size)?;
+        let mut data = std::ptr::null_mut();
+        // SAFETY: a buffer in a CPU-visible heap, mapped for the run; nothing
+        // is read back through the pointer.
+        unsafe { buffer.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut data)) }.ok()?;
+        if data.is_null() {
+            return None;
+        }
+        crate::made::at("card buffer", size);
+        MADE[4].fetch_add(1, Ordering::Relaxed);
+        MADE[5].fetch_add(size, Ordering::Relaxed);
+        crate::hostmem::heap(pool, &heap);
+        crate::residency::set_heap(&self.device, &heap, crate::residency::Priority::Elevated);
+        note_buffer("unordered access, over a mapped heap of its own", &buffer, size);
+        Some((buffer, heap, data.cast()))
     }
 
     /// A buffer as [`Host::uav_buffer`]'s of `size` bytes placed at byte

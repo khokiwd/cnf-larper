@@ -161,10 +161,11 @@ impl Tally {
     }
 }
 
-/// The optional checks after emission, one set per thread.
-struct Checks {
+/// The optional checks after emission, one set per thread: a validator of
+/// its own, and the one host device the threads share ([`open_host`]).
+struct Checks<'a> {
     validator: Option<Validator>,
-    host: Option<(Host, emit::HostShader)>,
+    host: Option<&'a (Host, emit::HostShader)>,
 }
 
 pub fn run(
@@ -191,11 +192,9 @@ pub fn run(
                 .map_or("dxil.dll".into(), |p| p.display().to_string())
         );
     }
-    if pipelines {
-        Host::new().map_err(anyhow::Error::msg)?;
-    }
-    let threads =
-        jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
+    let device = open_host(pipelines, Host::new)?.map(|h| (h, host::stub_ps()));
+    let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let threads = worker_threads(jobs, logical, pipelines, larp_hle::compile_slots);
     let seen = Mutex::new(HashSet::new());
     let total = Mutex::new(Tally::default());
     for root in &paths {
@@ -212,31 +211,25 @@ pub fn run(
             let jobs = sources(&data);
             let next = AtomicUsize::new(0);
             let named = AtomicUsize::new(0);
-            std::thread::scope(|s| {
-                for _ in 0..threads.min(jobs.len()) {
-                    s.spawn(|| {
-                        if larp_tracy::ON {
-                            let n = named.fetch_add(1, Ordering::Relaxed);
-                            larp_tracy::thread_name(&format!("larp-translate-{n}"));
-                        }
-                        let mut t = Tally {
-                            list,
-                            ..Tally::default()
-                        };
-                        let mut checks = Checks {
-                            validator: validate
-                                .then(|| Validator::load(dll.as_deref()).ok())
-                                .flatten(),
-                            host: pipelines
-                                .then(|| Host::new().ok().map(|h| (h, host::stub_ps())))
-                                .flatten(),
-                        };
-                        while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                            translate(job, entry.path(), &seen, &mut t, &mut checks);
-                        }
-                        lock(&total).merge(t);
-                    });
+            pool(threads.min(jobs.len()), device.as_ref(), |device| {
+                if larp_tracy::ON {
+                    let n = named.fetch_add(1, Ordering::Relaxed);
+                    larp_tracy::thread_name(&format!("larp-translate-{n}"));
                 }
+                let mut t = Tally {
+                    list,
+                    ..Tally::default()
+                };
+                let mut checks = Checks {
+                    validator: validate
+                        .then(|| Validator::load(dll.as_deref()).ok())
+                        .flatten(),
+                    host: device,
+                };
+                while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    translate(job, entry.path(), &seen, &mut t, &mut checks);
+                }
+                lock(&total).merge(t);
             });
         }
     }
@@ -587,7 +580,7 @@ fn check(
             &shader.dxil,
         );
     }
-    if let Some((h, stub_ps)) = &checks.host {
+    if let Some((h, stub_ps)) = checks.host {
         let made = match shader.stage {
             HwStage::Vs => h.pipeline(&shader, stub_ps).map(drop),
             HwStage::Cs => h.compute_pipeline(&shader).map(drop),
@@ -819,4 +812,103 @@ fn tally_structured(program: &ir::Program, s: &structure::Structured, t: &mut Ta
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The host device pipelines are made on, with `--pipelines`: one for the
+/// whole batch, made by `make` (`Host::new`), whose error ends the batch.
+///
+/// Each worker made a device of its own before, up to one per logical
+/// processor at once (issue #129). One is enough: `Host` holds only an
+/// `ID3D12Device`, which the `windows` crate declares `Send` and `Sync`,
+/// and D3D12 devices are free-threaded, pipeline creation included.
+fn open_host<H>(pipelines: bool, make: impl FnOnce() -> Result<H, String>) -> Result<Option<H>> {
+    pipelines.then(make).transpose().map_err(anyhow::Error::msg)
+}
+
+/// Runs `work` on `threads` threads at once, each given the one `host`.
+fn pool<H: Sync>(threads: usize, host: Option<&H>, work: impl Fn(Option<&H>) + Sync) {
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| work(host));
+        }
+    });
+}
+
+/// How many threads translate (`jobs`, else every one of `logical`
+/// processors). With `pipelines` each also has the host driver compile,
+/// which commits memory of its own: at most as many as a run's workers
+/// (three quarters of the processors, 2 to 24, `larp_gpu::pipeline`; an
+/// explicit `jobs` 1 to 24, as `LARP_PIPELINE_WORKERS` is), and of those
+/// what the commit headroom allows (`slots`,
+/// `larp_hle::compile_slots`). At least one.
+fn worker_threads(
+    jobs: Option<usize>,
+    logical: usize,
+    pipelines: bool,
+    slots: impl Fn(usize) -> usize,
+) -> usize {
+    if !pipelines {
+        return jobs.unwrap_or(logical).max(1);
+    }
+    let wanted = jobs.map_or_else(|| (logical * 3 / 4).clamp(2, 24), |j| j.clamp(1, 24));
+    slots(wanted).clamp(1, wanted)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Stands in for the host device: counts how many are made.
+    struct Device(u32);
+
+    #[test]
+    fn one_host_is_made_and_every_worker_shares_it() {
+        let made = AtomicUsize::new(0);
+        let host = open_host(true, || {
+            made.fetch_add(1, Ordering::Relaxed);
+            Ok(Device(7))
+        })
+        .unwrap();
+        let seen = Mutex::new(Vec::new());
+        // Two batches of eight workers, as two files or batches are.
+        for _ in 0..2 {
+            pool(8, host.as_ref(), |h| {
+                lock(&seen).push(h.map(|d| (std::ptr::from_ref(d) as usize, d.0)));
+            });
+        }
+        assert_eq!(made.load(Ordering::Relaxed), 1, "one device for the whole run");
+        let seen = seen.into_inner().unwrap();
+        assert_eq!(seen.len(), 16);
+        let first = seen[0].expect("workers are given the host");
+        assert!(seen.iter().all(|s| *s == Some(first)), "every worker shares the one host");
+
+        let none = open_host(false, || -> Result<Device, String> { panic!("no device without --pipelines") });
+        assert!(none.unwrap().is_none());
+        assert!(open_host(true, || -> Result<Device, String> { Err("no device".into()) }).is_err());
+    }
+
+    #[test]
+    fn the_host_device_and_its_stub_are_shared_across_threads() {
+        fn shared<T: Send + Sync>() {}
+        shared::<Host>();
+        shared::<emit::HostShader>();
+    }
+
+    #[test]
+    fn workers_making_pipelines_are_bounded_by_commit_headroom() {
+        // Translation alone: every logical processor, or as asked.
+        assert_eq!(worker_threads(None, 32, false, |_| 1), 32);
+        assert_eq!(worker_threads(Some(5), 32, false, |_| 1), 5);
+        // With pipelines: the runtime's worker count at most, then the
+        // commit headroom's slots.
+        assert_eq!(worker_threads(None, 32, true, |n| n), 24);
+        assert_eq!(worker_threads(None, 8, true, |n| n), 6);
+        assert_eq!(worker_threads(None, 32, true, |n| n.min(3)), 3);
+        assert_eq!(worker_threads(Some(64), 32, true, |n| n.min(4)), 4);
+        // An explicit --jobs is held to the runtime's 24 workers at most too.
+        assert_eq!(worker_threads(Some(64), 32, true, |n| n), 24);
+        assert_eq!(worker_threads(Some(3), 32, true, |n| n), 3);
+        assert_eq!(worker_threads(Some(0), 32, true, |_| 0), 1);
+        assert_eq!(worker_threads(None, 1, false, |n| n), 1);
+    }
 }

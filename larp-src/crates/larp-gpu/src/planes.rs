@@ -32,7 +32,8 @@ use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
-pub(crate) const SOURCE: &str = r#"
+pub(crate) const SOURCE: &str = concat!(crate::lut::hlsl!(), r#"
+Texture3D<float4> table : register(t2);
 Texture2D<float4> plane : register(t0);
 Texture2D<float4> interface_plane : register(t1);
 SamplerState stretch : register(s0);
@@ -40,6 +41,11 @@ cbuffer Params : register(b0) {
     float exposure_mul;
     float paper_white_nits;
     uint flags;
+    uint lut_input;   // 0: no table; 1: it takes the picture as shown
+    float lut_size;
+    float3 domain_min;
+    float3 domain_scale;
+    float kept_nits;  // the kept composite's nits to a unit of light
 };
 struct Corner {
     float4 at : SV_Position;
@@ -62,6 +68,18 @@ float3 linear_to_pq(float3 nits) {
     float3 p = pow(y, 0.1593017578125);
     return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
 }
+// The colour table on the HDR10 scene (PQ, BT.2020): its white is the paper white.
+float3 graded_pq(float3 pq) {
+    float3 wide = pq_to_linear(pq) / paper_white_nits;
+    float3 light = float3(dot(wide, float3(1.660491, -0.587641, -0.072850)),
+                          dot(wide, float3(-0.124550, 1.132900, -0.008349)),
+                          dot(wide, float3(-0.018151, -0.100579, 1.118730)));
+    float3 shown = lut_on_light(table, stretch, light, lut_size, domain_min, domain_scale);
+    float3 back = float3(dot(shown, float3(0.6274039, 0.3292830, 0.0433131)),
+                         dot(shown, float3(0.0690973, 0.9195404, 0.0113623)),
+                         dot(shown, float3(0.0163914, 0.0880133, 0.8955953)));
+    return linear_to_pq(max(back, 0.0) * paper_white_nits);
+}
 float4 adjust_plane(float4 col, float exposure, uint mode) {
     // mode & 2: SDR UI plane over HDR10 PQ back buffer
     if ((mode & 2u) != 0u) {
@@ -78,6 +96,23 @@ float4 adjust_plane(float4 col, float exposure, uint mode) {
         col.a = alpha;
         return col;
     }
+    // mode & 8: the plane is the kept composite, linear BT.709 against paper
+    // white (crate::lut_out).
+    if ((mode & 8u) != 0u) {
+        float3 c = max(col.rgb, 0.0);
+        // mode & 16: the signal is the picture's own code values (the light
+        // kept is their 2.2 power), not light.
+        if ((mode & 16u) != 0u) {
+            col.rgb = saturate(pow(c, 1.0 / 2.2));
+            col.a = 1.0;
+            return col;
+        }
+
+        col.rgb = linear_to_pq(float3(dot(c, float3(0.6274039, 0.3292830, 0.0433131)),
+                                      dot(c, float3(0.0690973, 0.9195404, 0.0113623)),
+                                      dot(c, float3(0.0163914, 0.0880133, 0.8955953))) * kept_nits);
+        col.a = 1.0;
+    }
     if (exposure != 1.0) {
         if ((mode & 1u) != 0u) {
             col.rgb = linear_to_pq(pq_to_linear(col.rgb) * exposure);
@@ -85,6 +120,9 @@ float4 adjust_plane(float4 col, float exposure, uint mode) {
             float3 lin = pow(max(col.rgb, 0.0), 2.2) * exposure;
             col.rgb = pow(saturate(lin), 1.0 / 2.2);
         }
+    }
+    if ((mode & 1u) != 0u && lut_input != 0u) {
+        col.rgb = graded_pq(col.rgb);
     }
     return col;
 }
@@ -100,7 +138,72 @@ float4 composite(Corner c) : SV_Target {
     ui = saturate(ui);
     return ui + video * (1.0 - ui.a);
 }
-"#;
+"#);
+
+/// The shader's constants: exposure, paper white, flags, the table's input, its
+/// size and its domain.
+const CONSTANTS: u32 = 12;
+
+fn constants(exposure_mul: f32, paper_white: f32, kept_nits: f32, flags: u32, lut: Option<&crate::lut::Loaded>) -> [u32; CONSTANTS as usize] {
+    let f = f32::to_bits;
+    let (input, size, min, max) = lut.map_or((0, 2, [0.0; 3], [1.0; 3]), |l| {
+        (1, l.cube.size, l.cube.min, l.cube.max)
+    });
+    let scale: [f32; 3] = std::array::from_fn(|i| 1.0 / (max[i] - min[i]));
+    [
+        f(exposure_mul),
+        f(paper_white),
+        flags,
+        input,
+        f(size as f32),
+        f(min[0]),
+        f(min[1]),
+        f(min[2]),
+        f(scale[0]),
+        f(scale[1]),
+        f(scale[2]),
+        f(kept_nits),
+    ]
+}
+
+/// The table the HDR10 scene is drawn with.
+fn table_here() -> Option<std::sync::Arc<crate::lut::Loaded>> {
+    crate::lut::current().filter(|l| l.kind == crate::lut::Kind::Display && crate::hdr::hdr_active())
+}
+
+/// Whether the scene has to be drawn through the shader for its table: it
+/// cannot be copied as it is.
+pub(crate) fn graded() -> bool {
+    table_here().is_some() || crate::lut_out::ready()
+}
+
+/// The textures of the tables used lately and their uploads: present lists in
+/// flight may still read one that was replaced, a few frames at most.
+static TABLES: Mutex<std::collections::VecDeque<(u64, ID3D12Resource, ID3D12Resource)>> =
+    Mutex::new(std::collections::VecDeque::new());
+const TABLES_KEPT: usize = 8;
+
+/// The texture of `lut`'s table, its upload recorded into `list` the first time.
+fn table_texture(device: &ID3D12Device, list: &ID3D12GraphicsCommandList, lut: &crate::lut::Loaded) -> Option<ID3D12Resource> {
+    let mut tables = TABLES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, texture, _)) = tables.iter().find(|t| t.0 == lut.load) {
+        return Some(texture.clone());
+    }
+    let (texture, upload, footprint) = match crate::postfx::upload_table(device, &lut.cube) {
+        Ok(made) => made,
+        Err(e) => {
+            tracing::warn!(error = %e, "present planes: no texture for the colour table");
+            return None;
+        }
+    };
+    crate::postfx::record_table_copy(list, &texture, &upload, footprint);
+    if tables.len() >= TABLES_KEPT {
+        tables.pop_front();
+    }
+    tables.push_back((lut.load, texture.clone(), upload));
+    tracing::info!(size = lut.cube.size, "present planes: the colour table goes on the HDR scene");
+    Some(texture)
+}
 
 /// Live exposure offset in EV (`LARP_EXPOSURE`, -2.0 to +2.0, 0.0 = off), stored as f32 bits.
 static EXPOSURE_EV: AtomicU32 = AtomicU32::new(0);
@@ -183,7 +286,7 @@ impl Pass {
         unsafe {
             let views: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: kind,
-                NumDescriptors: VIEWS * 2,
+                NumDescriptors: VIEWS * 3,
                 Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                 NodeMask: 0,
             })?;
@@ -208,6 +311,7 @@ impl Pass {
             RegisterSpace: 0,
             OffsetInDescriptorsFromTableStart: D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND,
         };
+        let table_range = D3D12_DESCRIPTOR_RANGE { NumDescriptors: 1, BaseShaderRegister: 2, ..range };
         let params = [
             D3D12_ROOT_PARAMETER {
                 ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
@@ -222,8 +326,15 @@ impl Pass {
                     Constants: D3D12_ROOT_CONSTANTS {
                         ShaderRegister: 0,
                         RegisterSpace: 0,
-                        Num32BitValues: 3,
+                        Num32BitValues: CONSTANTS,
                     },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+            },
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE { NumDescriptorRanges: 1, pDescriptorRanges: &table_range },
                 },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
             },
@@ -438,10 +549,24 @@ fn record_draw(
     ui: Option<Surface<'_>>,
     paint: Paint,
 ) -> bool {
+    // With RAW or LOG, the title's own interface blend is not shown: the
+    // plane it blends is drawn over the kept composite, as an SDR one is.
+    let hud = if paint == Paint::Video && ui.is_none() && crate::lut_out::ready() { crate::lut_out::interface() } else { None };
+    let (paint, ui) = match &hud {
+        Some((texture, viewed)) => (Paint::Composite, Some((texture, *viewed))),
+        None => (paint, ui),
+    };
     let Some(pass) = pass(&host.device) else { return false };
     let Some(root) = pass.root(&host.device, paint) else { return false };
     let Some(pipeline) = pass.pipeline(&host.device, format, paint, root) else { return false };
-    let slot = 2 * (pass.next.fetch_add(1, Ordering::Relaxed) % VIEWS);
+    let slot = 3 * (pass.next.fetch_add(1, Ordering::Relaxed) % VIEWS);
+    // Only the scene is graded, never what is blended over it.
+    let lut = table_here().filter(|_| paint != Paint::Overlay);
+    // With RAW or LOG, the composite kept stands in for the scene plane.
+    let kept = (paint != Paint::Overlay).then(crate::lut_out::captured).flatten();
+    let video = kept.as_ref().map_or(video, |(texture, viewed)| (texture, *viewed));
+    let table = lut.as_deref().and_then(|lut| table_texture(&host.device, list, lut));
+    let lut = lut.filter(|_| table.is_some());
     let mut view = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: video.1,
         ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
@@ -477,8 +602,19 @@ fn record_draw(
             0
         };
         let flags = flags | (u32::from(format == DXGI_FORMAT_R10G10B10A2_UNORM) << 2);
-        let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags];
-        list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
+        let flags = flags | if kept.is_some() { 8 | if crate::lut::data() { 16 } else { 0 } } else { 0 };
+        let constants = constants(exposure_mul, paper_white, paper_white, flags, lut.as_deref());
+        list.SetGraphicsRoot32BitConstants(1, CONSTANTS, constants.as_ptr().cast(), 0);
+        // The table's view after the planes'; a null one with none.
+        let table_view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R16G16B16A16_UNORM,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE3D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture3D: D3D12_TEX3D_SRV { MipLevels: 1, ..Default::default() } },
+        };
+        let cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + 2) * pass.step) as usize };
+        host.device.CreateShaderResourceView(table.as_ref(), Some(&table_view), cpu);
+        list.SetGraphicsRootDescriptorTable(2, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu.ptr + u64::from(2 * pass.step) });
         let window_viewport = aspect_viewport(size);
         let mut vp = window_viewport.unwrap_or(D3D12_VIEWPORT {
             TopLeftX: 0.0,
@@ -533,3 +669,64 @@ mod tests {
         assert!((uw.Width - 2857.67).abs() < 1.0);
     }
 }
+
+#[cfg(test)]
+mod lut_device_tests {
+    use super::*;
+    use crate::lut::{Kind, Loaded};
+    use crate::postfx::lut_device_tests::{FORMAT, cube, near, row};
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+
+    const WHITE: f32 = 150.0;
+
+    /// The plane pass over one row of PQ `pixels` as the HDR scene, with `lut`.
+    fn drawn(device: &ID3D12Device, pixels: &[[u32; 3]], lut: crate::lut::Cube, kind: Kind, extra: u32) -> Vec<[u32; 3]> {
+        let pass = Pass::new(device).unwrap();
+        let root = pass.root(device, Paint::Video).unwrap();
+        let pipeline = pass.pipeline(device, FORMAT, Paint::Video, root).unwrap();
+        let loaded = Loaded { cube: lut, kind, view: false, load: 1 };
+        // SAFETY: live objects, held through the run.
+        row(device, pixels, &loaded, |list, source, table| unsafe {
+            device.CreateShaderResourceView(source, None, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu });
+            device.CreateShaderResourceView(table, None, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + 2 * pass.step as usize });
+            let constants = constants(1.0, WHITE, WHITE, 1 | extra, Some(&loaded));
+            list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
+            list.SetGraphicsRootSignature(root);
+            list.SetPipelineState(&pipeline);
+            list.SetGraphicsRootDescriptorTable(0, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu });
+            list.SetGraphicsRoot32BitConstants(1, CONSTANTS, constants.as_ptr().cast(), 0);
+            list.SetGraphicsRootDescriptorTable(2, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(2 * pass.step) });
+        })
+    }
+
+    /// The PQ code (of 1023) of `nits`, and back.
+    fn code(nits: f32) -> u32 {
+        (crate::hdr::pq_encode(f64::from(nits)) * 1023.0).round() as u32
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 device"]
+    fn the_hdr_scene_is_graded() {
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain device creation on the default adapter.
+        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.unwrap();
+        let device = device.unwrap();
+        // (No pure primary at 10,000 nits: PQ is so steep at black that the
+        // matrices' last digits, under a thousandth of a nit, move its codes.)
+        let pixels = [[0, 0, 0], [1023, 1023, 1023], [900, 500, 500], [300, 520, 760], [512, 512, 512], [700, 650, 400]];
+        near(&drawn(&device, &pixels, cube(33, |c| c), Kind::Display, 0), &pixels, 3, "a table that changes nothing");
+
+        // A table of the picture as shown sees the scene against paper white.
+        let half = cube(33, |c| c.map(|v| v * 0.5));
+        let out = drawn(&device, &[[code(WHITE); 3]], half, Kind::Display, 0);
+        let decode = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+        near(&out, &[[code(decode(0.5) * WHITE); 3]], 4, "half of white");
+
+        // The kept composite (RAW, LOG): linear light against paper white.
+        let kept = [[0; 3], [1023; 3], [256; 3]];
+        let want = [0.0, 1.0, 256.0 / 1023.0].map(|v| [code(v * WHITE); 3]);
+        near(&drawn(&device, &kept, cube(33, |c| c), Kind::Display, 8), &want, 4, "the kept composite at paper white");
+
+    }
+}
+

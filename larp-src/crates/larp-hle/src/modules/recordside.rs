@@ -689,7 +689,9 @@ pub(super) fn frame_thread_class() -> Class {
     match current.name() {
         Some("larp-relay") => Class::Relay,
         Some("larp-land") => Class::Lander,
-        Some("larp-late-wait" | "larp-value-wait" | "larp-textures" | "larp-frame-pacer") => Class::Helper,
+        Some("larp-late-wait" | "larp-value-wait" | "larp-frame-pacer") => Class::Helper,
+        // `larp-textures-<n>`.
+        Some(name) if name.starts_with("larp-textures") => Class::Helper,
         Some(name) if name.starts_with("larp-wide-") => Class::Helper,
         // (`LARP_URGENT_THREADS=1`: the urgent pipeline threads bind as frame threads.)
         Some(name) if name.starts_with("larp-pipelines-urgent-") => Class::Helper,

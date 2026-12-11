@@ -101,6 +101,10 @@ use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::descriptor::View;
 
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 const BUFFER: u32 = 1;
 /// The most upload bytes that wait for a submission; past it an event's
 /// bytes are read and detiled at the drain instead.
@@ -957,28 +961,64 @@ fn read_late(late: &Late, by_drain: bool) {
     }
 }
 
-/// Hands `late` to the texture thread, started at the first one. Without
-/// the thread the drain reads it.
+/// The texture threads: a quarter of the processors, 2 to 4
+/// (`LARP_TEXTURE_THREADS`, 1 to 8).
+fn texture_threads() -> usize {
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    std::env::var("LARP_TEXTURE_THREADS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|n| (1..=8).contains(n))
+        .unwrap_or_else(|| (cores / 4).clamp(2, 4))
+}
+
+/// Which of `threads` reads the textures at `address`: always the same one,
+/// so that the reads of an address end in the order of its events.
+fn texture_thread_of(address: u64, threads: usize) -> usize {
+    ((address >> 16).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize % threads.max(1)
+}
+
+/// Hands `late` to its texture thread; they are started at the first one
+/// (several, after SomeRandomGame's pool). Without them the drain reads it.
 fn send_late(late: &Arc<Late>) {
-    static THREAD: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Arc<Late>>>>> = OnceLock::new();
-    let thread = THREAD.get_or_init(|| {
-        let (send, receive) = std::sync::mpsc::channel::<Arc<Late>>();
-        let work = move || {
-            crate::host::frame_thread();
-            for late in receive {
-                read_late(&late, false);
-            }
-        };
-        match std::thread::Builder::new().name("larp-textures".into()).spawn(work) {
-            Ok(_) => Some(Mutex::new(send)),
-            Err(e) => {
-                tracing::warn!("texture events: no texture thread, the drains read the textures' bytes: {e}");
-                None
+    type Senders = Vec<Mutex<std::sync::mpsc::Sender<Arc<Late>>>>;
+    static THREADS: OnceLock<Senders> = OnceLock::new();
+    let threads = THREADS.get_or_init(|| {
+        let mut senders = Senders::new();
+        for i in 0..texture_threads() {
+            let (send, receive) = std::sync::mpsc::channel::<Arc<Late>>();
+            let work = move || {
+                crate::host::frame_thread();
+                for late in receive {
+                    read_late(&late, false);
+                }
+            };
+            match std::thread::Builder::new().name(format!("larp-textures-{i}")).spawn(work) {
+                Ok(_) => senders.push(Mutex::new(send)),
+                Err(e) => tracing::warn!("texture events: a texture thread did not start: {e}"),
             }
         }
+        tracing::info!(threads = senders.len(), "texture events: texture threads");
+        senders
     });
-    if let Some(send) = thread {
-        let _ = send.lock().unwrap_or_else(|e| e.into_inner()).send(late.clone());
+    if !threads.is_empty() {
+        let at = texture_thread_of(late.address, threads.len());
+        let _ = threads[at].lock().unwrap_or_else(|e| e.into_inner()).send(late.clone());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn an_address_keeps_its_texture_thread_and_addresses_spread() {
+    for threads in 1..=8 {
+        let mut used = vec![false; threads];
+        for i in 0..256u64 {
+            let address = 0x10_0000_0000 + (i << 16);
+            let at = texture_thread_of(address, threads);
+            assert_eq!(at, texture_thread_of(address, threads));
+            used[at] = true;
+        }
+        assert!(used.iter().all(|&u| u), "{threads} threads: {used:?}");
     }
 }
 
@@ -1002,9 +1042,6 @@ struct Queue {
     /// Upload bytes waiting.
     bytes: u64,
     arena: Option<Arena>,
-    /// Uploads into title texture objects' host copies (the video planes),
-    /// in event order, their bytes taken at the event ([`take_objects`]).
-    objects: Vec<ObjectUpload>,
 }
 // SAFETY: D3D12 objects are free-threaded; the arena's mapping is written
 // only by the thread that cut the piece.
@@ -3504,7 +3541,7 @@ fn feed_made(
             add(counts.bytes + kind, f.total);
             // Queued before the host copy is said fed: a list that finds it
             // fed is submitted after this upload's drain.
-            with_queue(|q| q.objects.push(ObjectUpload { host: host.clone(), buffer, copies }));
+            lock(&OBJECT_UPLOADS).push(ObjectUpload { host: host.clone(), buffer, copies });
             fed.push((resource, host));
         }
     });
@@ -3734,12 +3771,16 @@ fn fed_check(resource: crate::object::This) {
     add(CHECK_US, began.elapsed().as_micros() as u64);
 }
 
+// Object events already own their staged bytes. Their publication and
+// drain do not need the registry upload queue or its arena lock.
+static OBJECT_UPLOADS: Mutex<Vec<ObjectUpload>> = Mutex::new(Vec::new());
+
 /// The uploads into title texture objects' host copies that wait (`Host::
 /// object_send`, ahead of the submission's lists: their copy takes each
 /// texture from the layouts the lists submitted so far left it in and
 /// back).
 pub(crate) fn take_objects() -> Vec<ObjectUpload> {
-    with_queue(|q| std::mem::take(&mut q.objects))
+    std::mem::take(&mut *lock(&OBJECT_UPLOADS))
 }
 
 /// An upload a drain records.

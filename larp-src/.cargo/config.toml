@@ -1,3 +1,8 @@
+[build]
+# AVX2-class code throughout (as VODKA ships): the title itself is built for
+# Zen 2, so a processor that runs it has these instructions.
+rustflags = ["-C", "target-cpu=x86-64-v3"]
+
 [env]
 # Tracy's client (`larp-tracy`, feature `tracy`) without call stacks: the
 # layer asks for none, and on Windows their set-up loads every module's

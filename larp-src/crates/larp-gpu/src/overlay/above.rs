@@ -121,10 +121,9 @@ impl Corner {
     fn show(&mut self, window: HWND, number: u64, view: &stats::View, area: (i32, i32, u32, u32), scaler: &mut Option<Scaler>) -> bool {
         let output = (area.2, area.3);
         stats::output(output.0, output.1);
-        let inset = stats::margin(output.1);
         // Where on the screen a box of `size` goes, kept for the mouse.
         let place = |size: (u32, u32)| {
-            let (x, y) = stats::corner(output, size, inset);
+            let (x, y) = stats::corner(output, size);
             (area.0 + x as i32, area.1 + y as i32)
         };
         // A corner held: stretched to follow the mouse, drawn again when let go.

@@ -1473,7 +1473,7 @@ impl HostHeap {
             }
             buffers.remove(&index)
         };
-        if was {
+        if was && !crate::draw::pass_making(std::ptr::from_ref(self) as usize, index) {
             self.changed
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -3556,6 +3556,11 @@ fn ahead_range(view: &View) -> Option<(u64, u64)> {
         View::Placed(_, resource, _) if resource[0] == 1 => buffer_extent(view),
         _ => None,
     }
+}
+
+/// [`make`] at a handle of a heap of the caller's own: whether a view was made.
+pub(crate) fn make_at(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> bool {
+    make(view, at).is_some()
 }
 
 /// Makes the host descriptor for `view` at `at`: the host resource it

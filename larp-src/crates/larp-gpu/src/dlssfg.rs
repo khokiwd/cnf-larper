@@ -318,10 +318,13 @@ fn through_skodar(requested: u32, by_skodar: bool) -> u32 {
     if by_skodar && requested <= 1 { 5 } else { requested }
 }
 
-/// Before the host starts: makes Skodar the DLSS of this run, if the
-/// generator asked for is DLSS or Automatic. True if it did.
+/// Before the host starts: makes Skodar the DLSS of this run, if frame
+/// generation is on and the generator asked for is DLSS or Automatic. True
+/// if it did. With frame generation off Streamline stays out: its swap chain
+/// presents on a queue of its own, which OBS's game capture does not find
+/// (it records blocks of older frames).
 pub(crate) fn dlss_through_skodar() -> bool {
-    if SKODAR_AT_START.get().is_some() || ASKED_GENERATOR.load(Relaxed) > 1 {
+    if SKODAR_AT_START.get().is_some() || asked() == 0 || ASKED_GENERATOR.load(Relaxed) > 1 {
         return false;
     }
     DLSS_BY_SKODAR.store(true, Relaxed);
@@ -912,7 +915,9 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         vectors_at_output: d.vectors_at_output,
         camera: CAMERA_SOURCE.get().and_then(|read| read()).inspect(turned),
     };
-    let key = title_list as usize;
+    // The list the submission will name: with calls written down, not the
+    // title's (`crate::list::thin`).
+    let key = crate::list::submitted_as(title_list) as usize;
     let mut pending = held(&PENDING);
     // A list recorded again without having been submitted, and lists the
     // title threw away.
@@ -937,7 +942,7 @@ pub(crate) fn discard_recording(list: This) {
         return;
     }
     let mut pending = held(&PENDING);
-    let _ = take_pending(&mut pending, list as usize);
+    let _ = take_pending(&mut pending, crate::list::submitted_as(list) as usize);
     PENDING_ANY.store(!pending.is_empty(), Relaxed);
 }
 
@@ -1404,6 +1409,7 @@ impl Presenting {
         // Copied where it has the window's size, drawn stretched where not.
         let whole = [pictures.made_for.0, pictures.made_for.1] == size
             && !crate::planes::exposure_active()
+            && !crate::planes::graded()
             && crate::planes::aspect_viewport(size).is_none();
         // The layer's panel over the picture, if one shows: its buffer.
         let mut panel = None;
@@ -1455,6 +1461,7 @@ impl Presenting {
         }
         if ran {
             self.present();
+            host.mark_present_queue();
         }
     }
 

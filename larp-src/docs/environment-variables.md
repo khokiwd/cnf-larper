@@ -73,9 +73,10 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_FULL_ADS` | `0`, `1` | `0` | Aiming in first person presses the right stick click, for the full aim down the sights. |
 | `LARP_MOUSE_SMOOTHING` | `0`, `1`, `2` | `0` | Spreads the raw mouse's movement over a few frames: low or high. |
 | `LARP_KIROSHI_ZOOM` | `0`, `1` | `0` | Zoom with L2/LT held and the D-pad up and down. |
+| `LARP_KIROSHI_ZOOM_DETAIL` | `0`, `1` | `0` | While zoomed, lower the object detail distance, more at each step. |
 | `LARP_FG_BACKEND` | `ngx`, `streamline` | `ngx` | Backend of the `dlss` frame generator. `ngx` is larp's own path (Windows and Wine alike). `streamline` is opt-in: NVIDIA Streamline (`sl.interposer.dll` + `sl.dlss_g`/`sl.reflex`/`sl.pcl`/`sl.common`, `nvngx_dlssg.dll`) is loaded before the device, the direct queue and swap chain are made through its proxies, and DLSS-G generates and paces frames at each present; Reflex then goes through Streamline. Anything missing: a warning and the plain present. |
 | `LARP_FRAME_GENERATOR` | `dlss`, `fsr`, `mvfg`, `ditto`, `skodar` | automatic | Selects the frame generator. `skodar` is the port from the Skodar build: it uses Streamline 2.14.16 to generate and pace frames, with an RTX 40/50 GPU and Windows hardware-accelerated GPU scheduling. It uses the Streamline files installed by `configure.cmd`, takes precedence over `LARP_FG_BACKEND`, and requires a restart to switch to or from it. |
-| `LARP_SKODAR_AUTO` | `0` to disable | on | With the frame generator on Automatic and frame generation on, an RTX 40/50 card with Streamline's files present uses Skodar (Streamline-paced DLSS frame generation) from the start. `0` keeps the layer's own DLSS frame generation for Automatic. Not used with `LARP_FG_BACKEND` set or under Wine. |
+| `LARP_SKODAR_AUTO` | `0` to disable | on | With the frame generator on Automatic and frame generation on, an RTX 40/50 card with Streamline's files present uses Skodar (Streamline-paced DLSS frame generation) from the start. With frame generation off at the start Streamline is not loaded (turned on mid-run, the layer's own DLSS frame generation serves until a restart). OBS's game capture records a broken picture while Streamline is loaded. `0` keeps the layer's own DLSS frame generation for Automatic. Not used with `LARP_FG_BACKEND` set or under Wine. |
 | `LARP_SKODAR_PATH` | `<path>` | `<exe>\streamline` | Streamline folder override for Skodar. Skodar also accepts `LARP_STREAMLINE_PATH` and `LARP_STREAMLINE_DIR` as fallbacks and requires a valid Authenticode signature on the interposer. |
 | `LARP_STREAMLINE_DIR` | `<path>` | first holding `sl.interposer.dll` of `<exe>\streamline`, `<exe>\dlss`, `LARP_DLSS_PATH` | Streamline's folder (`LARP_FG_BACKEND=streamline` only). |
 | `LARP_STREAMLINE_VERIFY` | `0` to skip | on | Authenticode signature check of `sl.interposer.dll` before it is loaded (`LARP_FG_BACKEND=streamline` only). |
@@ -117,7 +118,7 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_PIPELINE_DROP_GRACE_MS` | `<ms>` | `2500` | With `LARP_PIPELINE_WAIT_MS`: for this long after a pipeline's first dropped draw, its draws keep being dropped (the object appears a moment later) instead of the frame freezing until the driver has compiled it; after that they wait for it, so one-time draws are not lost (#335). `0` restores v1.1.6, where the second draw already waited the whole compile (0.2–2 s hitches while driving). |
 | `LARP_LANGUAGE` | `auto`, `en`, `de`, `fr`, `es`, `pl`, `pt-BR`, `tr`, `zh-CN`, `zh-TW` | `auto` (OS UI) | UI/overlay/CLI language (also switchable live in the `F10` menu or via `--lang`). |
 | `LARP_DSTORAGE_WORKERS` | `<1..64>` | topology and RAM | Overrides DirectStorage decompression worker count. The default caps the topology-selected pool by installed RAM (e.g. at most four workers on a 16 GiB PC). |
-| `LARP_DSTORAGE_STAGING_MB` | `<16..512>` | `32` | DirectStorage staging buffer size in MiB for fast NVMe drives. |
+| `LARP_DSTORAGE_STAGING_MB` | `<16..512>` | title's size x `LARP_DSTORAGE_STAGING_X` | Fixes the DirectStorage in-flight budget in MiB, in place of the scaled size. |
 | `LARP_STACKS_AT_KILL` | `0`, `1` | `0` | `1` prints every thread's stack when the title's 30 s watchdog kills the run (write to address 0, `+0x23cf683`), to name what the frame loop was stuck in. |
 | `LARP_TITLE_WATCHDOG` | `0` | unset (left alone) | `0` tells the title's 30 s watchdog to quit (1.0.2.1 only), so a long stall is not ended as a crash at `+0x23cf683`. A real hang then stays a hang. |
 | `LARP_NO_ADVISOR` | `0`, `1` | `0` | Silences startup NVIDIA shader heap and XMP/EXPO RAM speed warnings. |
@@ -178,3 +179,52 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_WEATHER_FIX` | `0`, `off`, `false`, `no` to disable | on (retail build) | Fixes dynamic weather getting stuck: forced-weather locks that never release after missions, seasonal lookups, overtime hold timers, a day-0 wraparound, the no-op `_RESET_WEATHER_OVERRIDES`, saves whose season fell behind their story progress (moved forward only), and a free-roam watchdog that releases leftover locks. Hands-off during missions, atmosphere presets and the pause menu. By sov87 (larp-weather-fix). |
 | `LARP_W32_DST_READS` | `1` | off | Shader translation fix for 32-lane waves (NVIDIA): an accumulate, swap or dot product that reads its own destination is no longer treated as the same in every lane, and DPP row masks test the console lane. Changes the picture only where the old translation was wrong. Shaders are translated again with it on (larpcity/larp #2096). |
 | `LARP_ISA_EXACT` | `1` | off | Shader translation fix: `abs`/`neg` on moves and selects flip sign bits instead of using float ops that can flush denormals or quiet NaNs, and round-to-nearest conversion is exact. Shaders are translated again with it on (larpcity/larp #2095). |
+
+## Performance switches ported from VODKA
+
+| Variable | Default | Effect |
+|---|---|---|
+| `LARP_ARENA_KEEP` | `256` | MB of returned streaming pages kept committed for reuse; `0` gives them back at once. |
+| `LARP_INFLATE` | libdeflate | `zlib` decompresses with zlib-rs instead. |
+| `LARP_OPUS` | libopus | `pure` decodes with the pure-Rust Opus decoder instead. |
+| `LARP_PATCH_CLZERO` | on | On processors without `clzero` (Intel), patches the title's zeroing loops at load; `0` emulates them as before. |
+| `LARP_FEED_SHARDS` | on | The title's graphics-heap announcements go through 8 locks of their own; `0` uses the single lock as before. |
+| `LARP_CARD_BUSY` | `0`, `1` | `0` | Logs GPU and thread use every 5 s. Off by default: each look costs about 20 ms of one CPU core. |
+| `LARP_HEAP_DIRECT` | `0`, `1` | `1` | Writes the title's graphics heap straight into card memory where safe (GPU upload heaps: Windows 11 24H2+ with Resizable BAR). `0` feeds it through the copy queue. Needs `LARP_FEED_SHARDS` on. |
+| `LARP_D3D12_BACKGROUND` | `0`, `1` | `0` | `1` leaves the D3D12 runtime's background shader recompiling on. |
+| `LARP_MESH_WARM` | `0`, `1` | `1` | Compiles mesh pipelines made during play on their worker thread, before their first draw. |
+
+### Added from VODKA v0.5.4
+
+| Variable | Default | Effect |
+|---|---|---|
+| `LARP_DEFER_LISTS` | off | `1`: the game's command list calls are only written down and threads of the layer translate them. `auto`: tries both while the game runs and keeps the faster. VODKA ships it on; it is off here until tried against the game. |
+| `LARP_THIN_THREADS` | processors - 2, at most 8 | Translating threads for `LARP_DEFER_LISTS`. |
+| `LARP_OPT_FENCE_WAIT` | on | The game's own fence wait loop sleeps until the fence is signalled instead of spinning. `0` leaves the game's loop. |
+| `LARP_OPTIONAL_SHADERS` | `0` | `1` also uses the 22 replacement shaders in `shader-replace/optional` (`shaders/optional/README.md`). Their output has not been checked on screen. |
+
+## Performance switches ported from SomeRandomGame
+
+All are on by default. See [somerandomgame-port.md](somerandomgame-port.md). Under the game's launcher, which clears
+`LARP_` variables, set them with `test-launch.ps1`.
+
+| Variable | Default | Effect |
+|---|---|---|
+| `LARP_BARRIER_MERGE` | on | A game barrier call's global barriers are merged. `0` records them as given. |
+| `LARP_COPY_WAIT_NAMED` | on | The wait before a buffer copy names its accesses. `0` uses any access. |
+| `LARP_UPLOAD_ONCE` | on | A buffer used by several lists of a submission is uploaded once. `0` uploads it per list. |
+| `LARP_HEAP_LOOKS` | lean | The heap pass skips slots only it has written. `all` looks at them again. |
+| `LARP_TEXTURE_THREADS` | cores / 4, 2 to 4 | Texture detiling threads (1 to 8). `1` is the old single thread. |
+| `LARP_DSTORAGE_HIT_DIRECT` | on | A decode cache hit is read straight into its destination buffer. `0` reads and copies. |
+| `LARP_DSTORAGE_STAGING_X` | `8` | Multiple of the game's staging buffer size allowed in flight (1 to 16). `1` is the old limit. |
+
+## Colour LUTs
+
+The F10 menu's DISPLAY > COLOR LUT row (`color_lut` in the settings file) grades the 3D picture, not the HUD.
+`LARP_LUT=<entry>` wins over it. Files in `bin\luts` are named for their input: `.log.pq.cube` (LogC3 in, HDR10 PQ BT.2020 out),
+`.di.cube` (DaVinci Intermediate / Wide Gamut in, gamma 2.2 out), `.log.cube` (LogC3 in, Rec.709 out), `.raw.cube`
+(RAW in), and plain `.cube` (the finished picture). All but the plain ones need HDR on: they are written into the title's
+own output table and presented at paper white, with the HUD in SDR over them. The one built-in entry, `log-c3`,
+sends the LogC3 code values as the signal, so an HDR screenshot holds the exact log picture for grading. One HDR look
+ships with Larper (`agx-hdr1000.log.pq.cube`, listed as `agx-hdr1000`, before `log-c3`); the folder, with it and a README, is created
+at the first start.

@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 pub type HRESULT = i32;
 pub const S_OK: HRESULT = 0;
@@ -148,7 +148,14 @@ pub(crate) fn release_boxed_held<T, G>(this: This, hold: impl FnOnce() -> G) -> 
     match refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)) {
         Ok(1) => {
             let held = hold();
-            private_data().retain(|&(object, _), _| object != this as usize);
+            // With no private data anywhere (as a rule) there is nothing to
+            // look through. What was set on this object was set before its
+            // last reference went, so the count shows it.
+            if PRIVATE_ENTRIES.load(Ordering::Acquire) != 0 {
+                let mut map = private_data();
+                map.retain(|&(object, _), _| object != this as usize);
+                PRIVATE_ENTRIES.store(map.len(), Ordering::Release);
+            }
             // SAFETY: that was the last reference to a `Box<T>`.
             drop(unsafe { Box::from_raw(this.cast_mut().cast::<T>()) });
             drop(held);
@@ -161,6 +168,9 @@ pub(crate) fn release_boxed_held<T, G>(this: This, hold: impl FnOnce() -> G) -> 
 
 /// Private data of every object, by object address and id.
 static PRIVATE: Mutex<BTreeMap<(usize, Iid), Vec<u8>>> = Mutex::new(BTreeMap::new());
+/// The entries [`PRIVATE`] has, written under its lock: releases and lookups
+/// leave the lock alone while it is zero (from SomeRandomGame).
+static PRIVATE_ENTRIES: AtomicUsize = AtomicUsize::new(0);
 
 fn private_data() -> std::sync::MutexGuard<'static, BTreeMap<(usize, Iid), Vec<u8>>> {
     PRIVATE.lock().unwrap_or_else(|e| e.into_inner())
@@ -176,6 +186,10 @@ extern "system" fn get_private_data(
     let (Some(id), Some(size)) = (unsafe { (id.as_ref(), size.as_mut()) }) else {
         return E_INVALIDARG;
     };
+    if PRIVATE_ENTRIES.load(Ordering::Acquire) == 0 {
+        *size = 0;
+        return NOT_FOUND;
+    }
     let map = private_data();
     let Some(value) = map.get(&(this as usize, *id)) else {
         *size = 0;
@@ -213,6 +227,7 @@ extern "system" fn set_private_data(
         let value = unsafe { std::slice::from_raw_parts(data, size as usize) };
         map.insert((this as usize, id), value.to_vec());
     }
+    PRIVATE_ENTRIES.store(map.len(), Ordering::Release);
     S_OK
 }
 
@@ -240,6 +255,10 @@ pub(crate) fn title_name(this: This) -> Option<String> {
 /// The object methods' name setter: names reach our log, and the host copy
 /// made after it where host objects are named.
 pub(crate) extern "system" fn set_name(this: This, name: *const u16) -> HRESULT {
+    // Nothing would use the name: it is not read.
+    if !crate::host::names_on() && !tracing::enabled!(tracing::Level::TRACE) {
+        return S_OK;
+    }
     let name = if name.is_null() {
         String::new()
     } else {

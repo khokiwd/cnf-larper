@@ -169,7 +169,7 @@ pub(crate) const LAYOUT_RENDER_TARGET: u32 = 2;
 pub(crate) const LAYOUT_UNORDERED_ACCESS: u32 = 3;
 const LAYOUT_DEPTH_STENCIL_WRITE: u32 = 4;
 const LAYOUT_DEPTH_STENCIL_READ: u32 = 5;
-const LAYOUT_SHADER_RESOURCE: u32 = 6;
+pub(crate) const LAYOUT_SHADER_RESOURCE: u32 = 6;
 pub(crate) const LAYOUT_COPY_SOURCE: u32 = 7;
 pub(crate) const LAYOUT_COPY_DEST: u32 = 8;
 const LAYOUT_RESOLVE_SOURCE: u32 = 9;
@@ -464,6 +464,45 @@ pub(crate) struct Global {
     pub(crate) access: [u32; 2],
 }
 
+/// `LARP_BARRIER_MERGE` (on unless `0`): a title call's global barriers merged
+/// into as few as order the same ([`merge_globals`]).
+fn merge_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_BARRIER_MERGE").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// The global barriers of one `Barrier` call, which are one group (none is
+/// ordered against another of the call), merged in place: with [`FULL`] among
+/// them it stands alone; else each is merged into the first earlier one it
+/// merges with ([`Global::merged`]). From SomeRandomGame.
+fn merge_globals(kept: &mut Vec<Global>) {
+    if kept.len() <= 1 {
+        return;
+    }
+    let only_full = |kept: &mut Vec<Global>| {
+        if kept.contains(&FULL) {
+            kept.clear();
+            kept.push(FULL);
+        }
+    };
+    only_full(kept);
+    let mut out = 0usize;
+    for i in 0..kept.len() {
+        let g = kept[i];
+        match kept[..out].iter().enumerate().find_map(|(at, p)| p.merged(&g).map(|m| (at, m))) {
+            Some((at, m)) => kept[at] = m,
+            None => {
+                kept[out] = g;
+                out += 1;
+            }
+        }
+    }
+    kept.truncate(out);
+    if out > 1 {
+        only_full(kept);
+    }
+}
+
 /// What a group of an unknown type or an entry with a value outside the
 /// title's mappings becomes: everything before, everything after.
 pub(crate) const FULL: Global = Global { sync: [SYNC_ALL, SYNC_ALL], access: [ACCESS_COMMON, ACCESS_COMMON] };
@@ -499,6 +538,25 @@ impl Global {
         }
         let textures = (before | after) & LAYOUTS.iter().fold(0, |all, l| all | l);
         LAYOUTS.iter().any(|layout| textures & !layout == 0)
+    }
+
+    /// The one global barrier that orders what `self` and `other` order, if
+    /// D3D12 takes it: the same SyncBefore and SyncAfter, each access the two
+    /// OR-ed, any (COMMON) where either is any (COMMON has no bit: OR-ing it
+    /// would narrow it to the other's).
+    fn merged(&self, other: &Global) -> Option<Global> {
+        if self.sync != other.sync || self.access.iter().chain(&other.access).any(|&a| a & ACCESS_NO_ACCESS != 0) {
+            return None;
+        }
+        let side = |a: u32, b: u32| if a == ACCESS_COMMON || b == ACCESS_COMMON { ACCESS_COMMON } else { a | b };
+        let merged = Global {
+            sync: self.sync,
+            access: [side(self.access[0], other.access[0]), side(self.access[1], other.access[1])],
+        };
+        // The host refuses depth write joined with any other access, even in
+        // a pair `global_takes` passes (measured: the list does not close).
+        let alone = |a: u32| a & ACCESS_DEPTH_STENCIL_WRITE == 0 || a == ACCESS_DEPTH_STENCIL_WRITE;
+        (merged.global_takes() && merged.access.iter().all(|&a| alone(a))).then_some(merged)
     }
 
     /// Whether its values are in the image of the title's mappings.
@@ -989,6 +1047,33 @@ fn parse_scoped_copy_barriers(value: Option<&str>) -> bool {
     value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
 }
 
+/// `LARP_COPY_WAIT_NAMED` (on unless `0`; from SomeRandomGame): the wait before
+/// a copy from a buffer names the accesses it orders. Upstream measured, on an
+/// RTX 3060, that with any access before and after a copy of a buffer that pixel
+/// shaders had written through unordered access read the bytes from before those
+/// writes.
+fn copy_wait_named() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_COPY_WAIT_NAMED").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// [`Wait::BufferCopyBefore`] with its accesses named: everything before, as
+/// with any access, and every way a buffer is read or written.
+fn named_buffer_copy_before(raytracing: bool) -> Global {
+    let mut before = ACCESS_VERTEX_BUFFER
+        | ACCESS_CONSTANT_BUFFER
+        | ACCESS_INDEX_BUFFER
+        | ACCESS_UNORDERED_ACCESS
+        | ACCESS_SHADER_RESOURCE
+        | ACCESS_INDIRECT_ARGUMENT
+        | ACCESS_COPY_DEST
+        | ACCESS_COPY_SOURCE;
+    if raytracing {
+        before |= ACCESS_RTAS_READ | ACCESS_RTAS_WRITE;
+    }
+    Global { sync: [SYNC_ALL, SYNC_COPY], access: [before, ACCESS_COPY_SOURCE | ACCESS_COPY_DEST] }
+}
+
 /// Whether buffer-only copy waits (`Wait::BufferCopyBefore` / `Wait::BufferCopyAfter`)
 /// narrow `SYNC_ALL` to buffer/shader/copy/RT stages so active `RENDER_TARGET` and
 /// `DEPTH_STENCIL` work is not drained (`LARP_SCOPED_COPY_BARRIER=1`, opt-in / default off).
@@ -1078,7 +1163,11 @@ impl Wait {
     /// D3D12 refuses another (the list does not close; vkd3d-proton takes
     /// it), so such a wait names what follows by its sync.
     fn global(self) -> Global {
-        self.global_for(scoped_copy_barriers(), crate::rt::active())
+        let (scoped, raytracing) = (scoped_copy_barriers(), crate::rt::active());
+        if matches!(self, Wait::BufferCopyBefore) && !scoped && copy_wait_named() {
+            return named_buffer_copy_before(raytracing);
+        }
+        self.global_for(scoped, raytracing)
     }
 
     #[cfg(feature = "diagnostics")]
@@ -1169,6 +1258,9 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         read.widen();
         read.host_access();
         read.dedup_globals();
+        if merge_on() {
+            merge_globals(&mut read.kept);
+        }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             let recorded = if read.kept.is_empty() && read.textures.is_empty() {
@@ -1840,5 +1932,153 @@ mod tests {
                 assert_eq!(tex_after.access, [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON]);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod merge_tests {
+    use super::*;
+
+    fn g(sync: [u32; 2], access: [u32; 2]) -> Global {
+        Global { sync, access }
+    }
+    const CS: u32 = SYNC_COMPUTE_SHADING;
+    const UAV: u32 = ACCESS_UNORDERED_ACCESS;
+    const SRV: u32 = ACCESS_SHADER_RESOURCE;
+
+    fn merged(mut v: Vec<Global>) -> Vec<Global> {
+        merge_globals(&mut v);
+        v
+    }
+
+    #[test]
+    fn a_full_barrier_stands_alone() {
+        let v = vec![g([CS, CS], [UAV, SRV]), FULL, g([SYNC_COPY, SYNC_ALL], [ACCESS_COPY_DEST, ACCESS_COMMON])];
+        assert_eq!(merged(v), [FULL]);
+    }
+
+    #[test]
+    fn the_same_syncs_join_their_accesses() {
+        let v = vec![
+            g([CS, CS], [UAV, SRV]),
+            g([SYNC_COPY, CS], [ACCESS_COPY_DEST, SRV]),
+            g([CS, CS], [UAV, UAV]),
+        ];
+        assert_eq!(merged(v), [g([CS, CS], [UAV, SRV | UAV]), g([SYNC_COPY, CS], [ACCESS_COPY_DEST, SRV])]);
+    }
+
+    #[test]
+    fn any_access_is_not_zero_bits() {
+        let v = vec![g([CS, SYNC_ALL], [UAV, ACCESS_COMMON]), g([CS, SYNC_ALL], [SRV, UAV])];
+        assert_eq!(merged(v), [g([CS, SYNC_ALL], [UAV | SRV, ACCESS_COMMON])]);
+    }
+
+    #[test]
+    fn pairs_d3d12_refuses_stay_apart() {
+        let none = g([CS, CS], [UAV, ACCESS_NO_ACCESS]);
+        assert_eq!(merged(vec![none, g([CS, CS], [UAV, SRV])]).len(), 2);
+        let ds = SYNC_DEPTH_STENCIL;
+        let v = vec![g([ds, ds], [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_DEPTH_STENCIL_WRITE]), g([ds, ds], [SRV, SRV])];
+        assert_eq!(merged(v).len(), 2);
+        // Depth write joins nothing, whatever the other side.
+        let v = vec![
+            g([ds, ds], [ACCESS_VERTEX_BUFFER, ACCESS_COMMON]),
+            g([ds, ds], [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_DEPTH_STENCIL_WRITE]),
+        ];
+        assert_eq!(merged(v).len(), 2);
+    }
+
+    #[test]
+    fn the_named_copy_wait_is_one_d3d12_takes() {
+        for raytracing in [false, true] {
+            let named = named_buffer_copy_before(raytracing);
+            assert!(named.global_takes());
+            assert_eq!(named.sync, Wait::BufferCopyBefore.global_for(false, raytracing).sync);
+            assert!(named.access[0] & UAV != 0);
+            assert_eq!(named.access[0] & ACCESS_RTAS_WRITE != 0, raytracing);
+        }
+    }
+}
+
+#[cfg(test)]
+mod merge_device_tests {
+    use super::*;
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12CreateDevice, ID3D12CommandAllocator, ID3D12Device,
+    };
+
+    /// Whether the host's runtime closes a list that holds `globals`.
+    fn closes(device: &ID3D12Device, globals: &[Global]) -> bool {
+        // SAFETY: plain objects of `device`; the barriers outlive the call.
+        unsafe {
+            let allocator: ID3D12CommandAllocator =
+                device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+            let group = D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_GLOBAL,
+                NumBarriers: globals.len() as u32,
+                Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: globals.as_ptr().cast() },
+            };
+            list.cast::<ID3D12GraphicsCommandList7>().unwrap().Barrier(&[group]);
+            list.Close().is_ok()
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 device"]
+    fn the_host_takes_the_named_wait_and_merged_barriers() {
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain device creation on the default adapter.
+        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.unwrap();
+        let device = device.unwrap();
+        // The check is live: any access before with a named one after is refused.
+        let refused = Global { sync: [SYNC_ALL, SYNC_ALL], access: [ACCESS_COMMON, ACCESS_SHADER_RESOURCE] };
+        assert!(!closes(&device, &[refused]));
+        for raytracing in [false, true] {
+            assert!(closes(&device, &[named_buffer_copy_before(raytracing)]), "raytracing {raytracing}");
+        }
+        let accesses = [
+            ACCESS_COMMON,
+            ACCESS_VERTEX_BUFFER,
+            ACCESS_CONSTANT_BUFFER,
+            ACCESS_INDEX_BUFFER,
+            ACCESS_RENDER_TARGET,
+            ACCESS_UNORDERED_ACCESS,
+            ACCESS_DEPTH_STENCIL_WRITE,
+            ACCESS_DEPTH_STENCIL_READ,
+            ACCESS_SHADER_RESOURCE,
+            ACCESS_INDIRECT_ARGUMENT,
+            ACCESS_COPY_DEST,
+            ACCESS_COPY_SOURCE,
+            ACCESS_RESOLVE_DEST,
+            ACCESS_RESOLVE_SOURCE,
+            ACCESS_RTAS_READ,
+            ACCESS_RTAS_WRITE,
+            ACCESS_SHADING_RATE_SOURCE,
+            // As the title may give them: several in one entry.
+            ACCESS_DEPTH_STENCIL_WRITE | ACCESS_DEPTH_STENCIL_READ,
+            ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE,
+            ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE,
+        ];
+        let all: Vec<Global> = accesses
+            .iter()
+            .flat_map(|&a| accesses.iter().map(move |&b| Global { sync: [SYNC_ALL, SYNC_ALL], access: [a, b] }))
+            .filter(|g| g.global_takes() && closes(&device, &[*g]))
+            .collect();
+        let (mut merged, mut bad) = (0, Vec::new());
+        for a in &all {
+            for b in &all {
+                if let Some(m) = a.merged(b) {
+                    merged += 1;
+                    if !closes(&device, &[m]) {
+                        bad.push((*a, *b, m));
+                    }
+                }
+            }
+        }
+        println!("{} pairs the host takes, {merged} merges of two of them", all.len());
+        assert!(bad.is_empty(), "{} refused, first {:?}", bad.len(), bad[0]);
     }
 }

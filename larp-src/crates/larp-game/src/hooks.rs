@@ -1260,6 +1260,13 @@ impl AudioMixUnlock {
     }
 }
 
+/// The title's fence wait and its default comparison helper (`larpcity/larp#4477`).
+#[derive(Debug, Clone, Copy)]
+pub struct FenceWait {
+    pub wait: Function,
+    pub default_compare: usize,
+}
+
 /// The hooks of one build.
 #[derive(Debug, Clone, Copy)]
 pub struct Hooks {
@@ -1281,6 +1288,8 @@ pub struct Hooks {
     /// and builds the frame's draws. The loading screen does not come
     /// through it.
     pub ingame_tick: Option<Function>,
+    /// The title's own wait for a fence value (`apps/larp` `hooks.rs` `fence_wait`).
+    pub fence_wait: Option<FenceWait>,
     /// `frame_post_frame_token(token)`: the render thread, at the start of
     /// each of its frames (`frame_new_gpu_frame_q`, its one caller), posts
     /// the frame's token item to the submit thread. `token` is 0 for a
@@ -1540,6 +1549,14 @@ const HOOKS: &[Hooks] = &[Hooks {
     // `push rsi`, `sub rsp, 30h`; `mov rsi, rcx` and a call follow.
     ingame_tick: Some(Function { rva: 0x81_2620, entry: &[0x56, 0x48, 0x83, 0xEC, 0x30], rip_relative: &[] }),
     // `sub rsp, 58h`, `mov rax, cs:g_frame_index`.
+    fence_wait: Some(FenceWait {
+        wait: Function {
+            rva: 0x4FB_0AD0,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x58],
+            rip_relative: &[],
+        },
+        default_compare: 0x10_A330,
+    }),
     post_frame_token: Some(Function {
         rva: 0x248_44D0,
         entry: &[0x48, 0x83, 0xEC, 0x58, 0x48, 0x8B, 0x05, 0x2D, 0x9E, 0x86, 0x04],

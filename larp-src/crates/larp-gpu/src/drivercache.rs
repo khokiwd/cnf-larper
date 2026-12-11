@@ -168,12 +168,55 @@ fn find() -> Vec<(usize, usize)> {
                 views.push((base, view_len(base)));
             }
         }
-        match base.checked_add(m.RegionSize) {
+        // An allocation that is no mapped view (the title's guarded arenas
+        // are tens of thousands of regions) is passed in a few asks.
+        let next = if m.Type != MEM_MAPPED && !m.AllocationBase.is_null() {
+            base.checked_add(m.RegionSize)
+                .map(|end| skip_allocation(m.AllocationBase as usize, end))
+        } else {
+            base.checked_add(m.RegionSize)
+        };
+        match next {
             Some(next) if next > at => at = next,
             _ => break,
         }
     }
     views
+}
+
+/// The end of the allocation at `alloc`, which reaches at least to `from`:
+/// by asks at doubling steps past it, then by halves. An allocation is one
+/// stretch of addresses, so an address that is still its own has all before
+/// it (VODKA's `drivercache::skip_allocation`).
+fn skip_allocation(alloc: usize, from: usize) -> usize {
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+    // The end of the region of `alloc` holding `at`, if one does.
+    let own = |at: usize| {
+        // SAFETY: plain data filled in by the query.
+        let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        (unsafe { VirtualQuery(at as *const _, &mut m, size_of_val(&m)) } != 0
+            && m.AllocationBase as usize == alloc)
+            .then(|| m.BaseAddress as usize + m.RegionSize)
+    };
+    let (mut lo, mut step) = (from, 64usize << 10);
+    let mut hi = loop {
+        let Some(probe) = lo.checked_add(step) else { return lo };
+        let Some(end) = own(probe) else { break probe };
+        lo = end;
+        step = (step * 2).min(1 << 30);
+    };
+    // `lo`: the end of a region of its own; `hi`: not its own.
+    while lo < hi {
+        let mid = (lo + (hi - lo) / 2) & !0xfff;
+        let at = mid.max(lo);
+        match own(at) {
+            Some(end) => lo = end,
+            None if at == lo => break,
+            None => hi = at,
+        }
+    }
+    lo
 }
 
 /// The length of the view at `base`: its regions while they share it as
@@ -320,6 +363,53 @@ mod tests {
             );
             UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view.cast() });
             CloseHandle(section);
+        }
+    }
+
+    /// The skip ends where asking region by region does.
+    #[test]
+    fn an_allocation_is_passed_to_its_end() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        for pages in [1usize, 2, 17, 1000, 5000] {
+            // SAFETY: a reservation of ours, released below.
+            unsafe {
+                let base = VirtualAlloc(std::ptr::null(), pages * 4096, MEM_RESERVE, PAGE_READWRITE) as usize;
+                assert!(base != 0);
+                for i in (0..pages).step_by(2) {
+                    assert!(!VirtualAlloc((base + i * 4096) as _, 4096, MEM_COMMIT, PAGE_READWRITE).is_null());
+                }
+                let end = base + view_len(base);
+                assert_eq!(skip_allocation(base, base + 4096), end, "{pages} pages");
+                VirtualFree(base as _, 0, MEM_RELEASE);
+            }
+        }
+    }
+
+    /// A measurement, not a check: the scan's time with one allocation cut
+    /// into 100,000 regions, as the title's guarded arenas are.
+    /// `cargo test --release -p larp-gpu scan_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn scan_cost() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const PAGES: usize = 100_000;
+        // SAFETY: a reservation of ours, released below.
+        unsafe {
+            let base = VirtualAlloc(std::ptr::null(), PAGES * 4096, MEM_RESERVE, PAGE_READWRITE) as usize;
+            assert!(base != 0);
+            for i in (0..PAGES).step_by(2) {
+                assert!(!VirtualAlloc((base + i * 4096) as _, 4096, MEM_COMMIT, PAGE_READWRITE).is_null());
+            }
+            let started = std::time::Instant::now();
+            for _ in 0..10 {
+                std::hint::black_box(find());
+            }
+            println!("scan: {:?} a look", started.elapsed() / 10);
+            VirtualFree(base as _, 0, MEM_RELEASE);
         }
     }
 }

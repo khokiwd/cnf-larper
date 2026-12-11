@@ -20,11 +20,13 @@ use std::time::Duration;
 
 const EVERY: Duration = Duration::from_secs(5);
 
-/// Starts the thread once (no-op with `LARP_CARD_BUSY=0`).
+/// Starts the thread once, only with `LARP_CARD_BUSY=1`: a look walks the
+/// system's counters of every program and every thread (some 20 ms of a core),
+/// for log lines alone.
 pub(crate) fn start() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
-        if !crate::switch_on("LARP_CARD_BUSY") {
+        if !std::env::var("LARP_CARD_BUSY").is_ok_and(|v| v.trim() == "1") {
             return;
         }
         let _ = std::thread::Builder::new().name("larp-card-busy".into()).spawn(|| {

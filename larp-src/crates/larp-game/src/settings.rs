@@ -39,6 +39,9 @@ pub enum Target {
     /// The upscaled picture's sharpening (`larp_gpu::sharpen`): 0 off
     /// to 1.
     Sharpening,
+    /// The colour lookup table on the finished picture (`larp_gpu::lut`):
+    /// 0 off, else the table's place among those found, from 1.
+    Lut,
     /// Live exposure brightness offset in EV (`larp_gpu::planes`): -2.0 to +2.0.
     Exposure,
     HudPlacement,
@@ -62,6 +65,8 @@ pub enum Target {
     FirstPerson,
     /// Zoom with the left trigger and the D-pad (`kiroshi_zoom`).
     KiroshiZoom,
+    /// Object detail distance lowered while zoomed (`kiroshi_zoom_detail`).
+    KiroshiZoomDetail,
     /// The raw mouse aim evened out over frames (`mouse_smoothing`): 0 off,
     /// 1 low, 2 high.
     MouseSmoothing,
@@ -153,6 +158,7 @@ impl Target {
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("off"),
+            Target::Lut => Some("off"),
             Target::Exposure => Some("0.0 EV"),
             Target::HudPlacement => Some("centered"),
             Target::HudScale => Some("100%"),
@@ -163,7 +169,7 @@ impl Target {
             Target::TextureDetail => Some("full"),
             Target::NvapiCvv => Some("off"),
             Target::Language => Some("auto"),
-            Target::FirstPerson | Target::KiroshiZoom | Target::FullAds | Target::MouseSmoothing => Some("off"),
+            Target::FirstPerson | Target::KiroshiZoom | Target::KiroshiZoomDetail | Target::FullAds | Target::MouseSmoothing => Some("off"),
             Target::Startup(Startup::Prompts) => Some("xbox"),
             Target::Startup(Startup::MouseSens) => Some("1x"),
             Target::Startup(Startup::RawMouse) => Some("on"),
@@ -181,6 +187,7 @@ impl Target {
             | Target::Reflex
             | Target::Upscaler
             | Target::Sharpening
+            | Target::Lut
             | Target::HudPlacement
             | Target::HudScale
             | Target::FieldOfView
@@ -191,6 +198,7 @@ impl Target {
             | Target::NvapiCvv
             | Target::FirstPerson
             | Target::KiroshiZoom
+            | Target::KiroshiZoomDetail
             | Target::MouseSmoothing
             | Target::FullAds
             | Target::Language
@@ -451,6 +459,17 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_SHARPENING"),
     },
     Setting {
+        key: "color_lut",
+        page: Page::Picture,
+        label: "Color LUT",
+        about: "A colour lookup table on the 3D picture, not the HUD: off, agx-hdr1000 (an AgX HDR look that ships with Larper), log-c3 (the log values as the signal, for HDR screenshots to grade), or the name of a .cube file in bin\\luts without its extension (.log: ARRI LogC3 input, .log.pq: LogC3 in and HDR10 PQ out, .di: DaVinci Intermediate input, .raw: all need HDR on, and the HUD then appears in SDR; see luts\\README.txt).",
+        target: Target::Lut,
+        // The files found are added when the settings are read.
+        choices: &[c("off", 0.0)],
+        when: When::Now,
+        env: Some("LARP_LUT"),
+    },
+    Setting {
         key: "hud_placement",
         page: Page::Picture,
         label: "HUD placement",
@@ -573,6 +592,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: Some("LARP_KIROSHI_ZOOM"),
+    },
+    Setting {
+        key: "kiroshi_zoom_detail",
+        page: Page::Picture,
+        label: "Zoom performance",
+        about: "While Kiroshi Optics Zoom is zoomed in, lowers the object detail distance, more at each step. Distant objects look less detailed through the zoom.",
+        target: Target::KiroshiZoomDetail,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_KIROSHI_ZOOM_DETAIL"),
     },
     Setting {
         key: "mouse_smoothing",

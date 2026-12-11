@@ -341,7 +341,9 @@ fn vibration(level: f32) -> Trigger {
     }
     let clamped = level.clamp(0.0, 1.0);
     let force = (clamped * 7.0).round() as u8;
-    if std::env::var("LARP_DS_TRIGGER_RUMBLE").as_deref() == Ok("wall") {
+    // Asked at every rumble report: read once.
+    static WALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *WALL.get_or_init(|| std::env::var("LARP_DS_TRIGGER_RUMBLE").as_deref() == Ok("wall")) {
         zone_effect(0x21, force, 0)
     } else {
         let freq = (28.0 + clamped * 52.0).round() as u8;

@@ -24,7 +24,7 @@ mod menu;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering, AtomicU32};
 
 use larp_game::hooks::SettingsManager;
 use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Startup, Target, When, size, size_of};
@@ -159,6 +159,8 @@ struct State {
     live: bool,
     /// The title's first apply was seen.
     applied: bool,
+    /// The detail distance the zoom lowers.
+    lod: LodZoom,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -178,6 +180,25 @@ pub(super) fn set_menu_open(open: bool) {
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The COLOR LUT option with a choice for each table found beside the
+/// program; any other option as it is.
+fn with_luts(def: &'static Setting) -> &'static Setting {
+    if def.target != Target::Lut {
+        return def;
+    }
+    static WITH: std::sync::OnceLock<Setting> = std::sync::OnceLock::new();
+    WITH.get_or_init(|| {
+        let mut choices = def.choices.to_vec();
+        choices.extend(
+            larp_gpu::lut::names()
+                .iter()
+                .enumerate()
+                .map(|(i, &text)| larp_game::settings::Choice { text, value: (i + 1) as f64 }),
+        );
+        Setting { choices: choices.leak(), ..*def }
+    })
 }
 
 /// The choice of `s` whose text is `value` (any case) or whose number it
@@ -321,12 +342,18 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             set.map(|set| f64::from(u8::from(set != which.is_effect())))
         }
         // The levels down, 0 to 2, or one of the option's own values.
-        Target::TextureDetail | Target::FirstPerson | Target::KiroshiZoom | Target::FullAds | Target::MouseSmoothing => match text.trim() {
+        Target::TextureDetail | Target::FirstPerson | Target::KiroshiZoom | Target::KiroshiZoomDetail | Target::FullAds | Target::MouseSmoothing => match text.trim() {
             "0" => Some(0.0),
             "1" => Some(1.0),
             "2" if matches!(s.target, Target::TextureDetail | Target::MouseSmoothing) => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
+        // A table's name.
+        Target::Lut => with_luts(SETTINGS.iter().find(|d| d.target == Target::Lut)?)
+            .choices
+            .iter()
+            .find(|c| c.text.eq_ignore_ascii_case(text.trim()))
+            .map(|c| c.value),
         Target::NvapiCvv => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
@@ -369,6 +396,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Upscaler => larp_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
+        Target::Lut => larp_gpu::lut::ask(value.unwrap_or(0.0) as usize),
         Target::Exposure => larp_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
         Target::HudPlacement => larp_gpu::hud_layout::ask_placement(value.unwrap_or(0.0)),
         Target::HudScale => larp_gpu::hud_layout::ask_scale(value.unwrap_or(1.0)),
@@ -377,6 +405,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::KiroshiZoom => crate::zoom::set(value == Some(1.0)),
+        Target::KiroshiZoomDetail => crate::zoom::set_detail(value == Some(1.0)),
         Target::MouseSmoothing => crate::mouselook::set_smoothing(value.unwrap_or(0.0) as u32),
         Target::FullAds => crate::firstperson::set_ads(value == Some(1.0)),
         Target::FieldOfView => crate::firstperson::set_fov(value.unwrap_or(100.0) as u32),
@@ -503,11 +532,12 @@ pub fn patch_report(which: Startup, line: impl Into<String>) {
 fn ours_status(target: Target) -> String {
     match target {
         Target::NvapiCvv => larp_gpu::nvapi::status(),
-        Target::FirstPerson | Target::KiroshiZoom | Target::FullAds | Target::MouseSmoothing | Target::Language => String::new(),
+        Target::FirstPerson | Target::KiroshiZoom | Target::KiroshiZoomDetail | Target::FullAds | Target::MouseSmoothing | Target::Language => String::new(),
         Target::Reflex => larp_gpu::reflex::status(),
         Target::FrameGeneration => larp_gpu::dlssfg::status(),
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
         Target::Sharpening => larp_gpu::sharpen::status(),
+        Target::Lut => larp_gpu::lut::status(),
         Target::Exposure => larp_gpu::planes::exposure_status(),
         Target::HudPlacement | Target::HudScale | Target::FieldOfView => String::new(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
@@ -605,6 +635,7 @@ pub fn load(path: PathBuf) {
     let file = file::File::parse(&text);
     let mut opts: Vec<Opt> = SETTINGS
         .iter()
+        .map(|def| with_luts(def))
         .map(|def| Opt {
             def,
             wanted: None,
@@ -722,6 +753,7 @@ pub fn load(path: PathBuf) {
         manager: None,
         live: false,
         applied: false,
+        lod: LodZoom::default(),
     });
 }
 
@@ -883,6 +915,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Reflex
             | Target::Upscaler
             | Target::Sharpening
+            | Target::Lut
             | Target::HudPlacement
             | Target::HudScale
             | Target::FieldOfView
@@ -893,6 +926,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::NvapiCvv
             | Target::FirstPerson
             | Target::KiroshiZoom
+            | Target::KiroshiZoomDetail
             | Target::MouseSmoothing
             | Target::FullAds
             | Target::Language
@@ -935,6 +969,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Reflex
             | Target::Upscaler
             | Target::Sharpening
+            | Target::Lut
             | Target::HudPlacement
             | Target::HudScale
             | Target::FieldOfView
@@ -945,6 +980,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::NvapiCvv
             | Target::FirstPerson
             | Target::KiroshiZoom
+            | Target::KiroshiZoomDetail
             | Target::MouseSmoothing
             | Target::FullAds
             | Target::Language
@@ -965,6 +1001,17 @@ pub unsafe fn applying(block: *mut u8) {
     let Some(s) = guard.as_mut() else { return };
     let first = !s.applied;
     s.applied = true;
+    // A block that carries the zoom's lowered detail distance (a copy of the
+    // current one) gets the unzoomed value back before anything reads it.
+    let lod = lod_target();
+    if let Some(Target::Field { at, kind }) = lod {
+        // SAFETY: the caller's block; the offset lies inside it (the table).
+        unsafe {
+            if let Some(base) = s.lod.unzoomed(read(block, at, kind)) {
+                write(block, at, kind, base);
+            }
+        }
+    }
     let mut ours = Vec::new();
     for o in &mut s.opts {
         // SAFETY: the caller's block.
@@ -1006,6 +1053,16 @@ pub unsafe fn applying(block: *mut u8) {
             }
         }
     }
+    // The zoom's lowered detail distance, over what the block now holds.
+    if let Some(Target::Field { at, kind }) = lod {
+        let factor = crate::zoom::detail();
+        // SAFETY: the caller's block, writable.
+        unsafe {
+            let out = s.lod.zoomed(read(block, at, kind), factor);
+            write(block, at, kind, out);
+        }
+        LOD_GIVEN.store(factor.to_bits(), Ordering::Release);
+    }
     // SAFETY: the caller supplies the complete writable settings block.
     unsafe { apply_motion_blur_floor(block) };
     // The layer's frame clock follows the cap the title makes current
@@ -1042,6 +1099,33 @@ pub unsafe fn applying(block: *mut u8) {
                 format!("ours put in: {}", ours.join(", "))
             }
         );
+    }
+}
+
+/// The zoom factor in the detail distance the title last got from us (`f32` bits).
+static LOD_GIVEN: AtomicU32 = AtomicU32::new(0x3F80_0000);
+
+fn lod_target() -> Option<Target> {
+    static TARGET: std::sync::OnceLock<Option<Target>> = std::sync::OnceLock::new();
+    *TARGET.get_or_init(|| SETTINGS.iter().find(|d| d.key == "lod_scale").map(|d| d.target))
+}
+
+/// The object detail distance behind the zoom's lowering of it
+/// (`crate::zoom::detail`): the value without it, and what was given.
+#[derive(Default)]
+struct LodZoom(Option<(f64, f64)>);
+
+impl LodZoom {
+    /// The value without the zoom, if `held` is the one last given.
+    fn unzoomed(&self, held: f64) -> Option<f64> {
+        self.0.and_then(|(base, out)| (held == out).then_some(base))
+    }
+
+    /// What to give for `base` at `factor` (kept as the field holds it).
+    fn zoomed(&mut self, base: f64, factor: f32) -> f64 {
+        let out = f64::from((base * f64::from(factor)) as f32);
+        self.0 = Some((base, out));
+        out
     }
 }
 
@@ -1109,7 +1193,10 @@ pub unsafe fn updating(manager: usize) {
 pub unsafe fn asking(manager: usize) {
     #[cfg(feature = "diagnostics")]
     count::asked();
-    if !QUEUED.load(Ordering::Acquire) {
+    // The zoom's detail distance changed since the title was last given one.
+    let factor = crate::zoom::detail();
+    let zoomed = factor.to_bits() != LOD_GIVEN.load(Ordering::Acquire);
+    if !zoomed && !QUEUED.load(Ordering::Acquire) {
         return;
     }
     #[cfg(feature = "diagnostics")]
@@ -1150,6 +1237,19 @@ pub unsafe fn asking(manager: usize) {
         }
     }
     QUEUED.store(false, Ordering::Release);
+    if zoomed && let Some(Target::Field { at, kind }) = lod_target() {
+        // SAFETY: our copy, BLOCK_SIZE bytes.
+        unsafe {
+            let held = read(block, at, kind);
+            let base = s.lod.unzoomed(held).unwrap_or(held);
+            let out = s.lod.zoomed(base, factor);
+            write(block, at, kind, out);
+            if out != held {
+                given.push(format!("lod_scale={out:.3} (zoom)"));
+            }
+        }
+        LOD_GIVEN.store(factor.to_bits(), Ordering::Release);
+    }
     drop(guard);
     if given.is_empty() {
         return;
@@ -1200,6 +1300,25 @@ fn thread() -> String {
     // SAFETY: a plain query.
     let id = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
     format!("thread {id}")
+}
+
+#[cfg(test)]
+mod lod_zoom_tests {
+    use super::LodZoom;
+
+    #[test]
+    fn zoom_steps_scale_from_the_unzoomed_value_and_restore_it() {
+        let mut lod = LodZoom::default();
+        assert_eq!(lod.unzoomed(1.5), None);
+        assert_eq!(lod.zoomed(1.5, 1.0), 1.5);
+        let half = lod.zoomed(1.5, 0.5);
+        assert_eq!(half, 0.75);
+        // The next step starts from the unzoomed value, not the lowered one.
+        assert_eq!(lod.unzoomed(half), Some(1.5));
+        // A value the title or the menu put there is its own.
+        assert_eq!(lod.unzoomed(2.0), None);
+        assert_eq!(lod.zoomed(1.5, 1.0), 1.5);
+    }
 }
 
 #[cfg(test)]

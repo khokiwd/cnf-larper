@@ -24,6 +24,8 @@ const REST: f32 = 0.15;
 #[derive(Debug)]
 struct Zoom {
     enabled: bool,
+    /// The option `kiroshi_zoom_detail`.
+    lower_detail: bool,
     step: usize,
     /// The magnification the camera has now.
     now: f32,
@@ -36,7 +38,7 @@ struct Zoom {
 }
 
 impl Zoom {
-    const NEW: Zoom = Zoom { enabled: false, step: 0, now: 1.0, at: None, up: false, down: false, keep_up: false, keep_down: false };
+    const NEW: Zoom = Zoom { enabled: false, lower_detail: false, step: 0, now: 1.0, at: None, up: false, down: false, keep_up: false, keep_down: false };
 
     /// One poll of the pad: whether the title is to be given neither up, nor down.
     fn pad(&mut self, trigger: f32, up: bool, down: bool) -> (bool, bool) {
@@ -70,6 +72,12 @@ impl Zoom {
         self.now
     }
 
+    /// One over the square root of the step's magnification: part of the
+    /// detail the narrower view asks for is kept.
+    fn detail(&self) -> f32 {
+        if self.lower_detail { STEPS[self.step].sqrt().recip() } else { 1.0 }
+    }
+
     /// The right stick as the title is given it.
     fn aim(&self, x: f32, y: f32) -> (f32, f32) {
         let length = x.hypot(y);
@@ -95,6 +103,18 @@ pub fn set(enabled: bool) {
     if !enabled {
         z.step = 0;
     }
+}
+
+/// The option `kiroshi_zoom_detail`.
+pub fn set_detail(enabled: bool) {
+    zoom().lower_detail = enabled;
+}
+
+/// What the object detail distance is to be multiplied by now
+/// (`crate::settings`): by the step asked for, not the eased picture, so the
+/// title is given a new value only at a step.
+pub fn detail() -> f32 {
+    zoom().detail()
 }
 
 /// [`Zoom::pad`] of the pad's poll.
@@ -148,6 +168,17 @@ mod tests {
         let mut off = Zoom::NEW;
         assert_eq!(off.pad(1.0, true, false), (false, false));
         assert_eq!(off.step, 0);
+    }
+
+    #[test]
+    fn the_detail_distance_drops_with_each_step_only_when_asked() {
+        let mut z = on();
+        z.step = 3;
+        assert_eq!(z.detail(), 1.0);
+        z.lower_detail = true;
+        assert_eq!(z.detail(), 0.5);
+        z.step = 0;
+        assert_eq!(z.detail(), 1.0);
     }
 
     #[test]

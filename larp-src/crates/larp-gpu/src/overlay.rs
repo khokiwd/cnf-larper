@@ -910,7 +910,7 @@ mod copy {
         }
         let (x, y) = match place {
             Place::Middle => super::f1::corner((width, height), (f.Width, f.Height)),
-            Place::Corner => super::stats::corner((width, height), (f.Width, f.Height), inset),
+            Place::Corner => super::stats::corner((width, height), (f.Width, f.Height)),
             Place::Top => ((width - f.Width) / 2, inset),
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {

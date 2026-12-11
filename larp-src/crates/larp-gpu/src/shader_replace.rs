@@ -228,7 +228,13 @@ pub fn open() -> Result<(), String> {
                 );
                 return Ok(HashMap::new());
             }
-            folder().and_then(|dir| read(&dir))
+            folder().and_then(|dir| {
+                let mut files = read(&dir)?;
+                if optional_wanted() {
+                    add_optional(&mut files, &dir.join("optional"))?;
+                }
+                Ok(files)
+            })
         })
         .as_ref()
         .map(|_| ())
@@ -240,6 +246,20 @@ pub fn open() -> Result<(), String> {
 /// replacement from one that does not without moving the folder.
 fn switched_off() -> bool {
     std::env::var("LARP_SHADER_REPLACE").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "none"))
+}
+
+/// `LARP_OPTIONAL_SHADERS=1`: the folder's `optional` replacements are used
+/// too (`shaders/optional`: from VODKA, not yet checked on screen here).
+fn optional_wanted() -> bool {
+    std::env::var("LARP_OPTIONAL_SHADERS").is_ok_and(|v| matches!(v.trim(), "1" | "on"))
+}
+
+/// Adds the replacements of `dir` for the programs `files` has none for.
+fn add_optional(files: &mut Replacements, dir: &Path) -> Result<(), String> {
+    for (key, file) in read(dir)? {
+        files.entry(key).or_insert(file);
+    }
+    Ok(())
 }
 
 /// The usable files, read by [`open`] at the start.

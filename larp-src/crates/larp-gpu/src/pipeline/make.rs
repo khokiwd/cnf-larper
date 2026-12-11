@@ -34,6 +34,8 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+mod meshwarm;
+
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
@@ -328,6 +330,7 @@ impl Pending {
             }
             asked
         };
+        meshwarm::after_make(made.as_ref(), !bulk_building());
         if keep {
             let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
             kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
@@ -1840,8 +1843,90 @@ fn next() -> Arc<Pending> {
     }
 }
 
+/// Physical and commit memory as Windows reports them now.
+fn memory_status() -> Option<windows_sys::Win32::System::SystemInformation::MEMORYSTATUSEX> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: plain data the call fills in.
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: a sized structure.
+    (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then_some(m)
+}
+
+/// The most workers a PC's physical memory lets compile at once by default
+/// (the driver holds some hundreds of MB for each compile; VODKA #239).
+fn memory_cap(ram_gib: Option<u64>) -> usize {
+    match ram_gib {
+        Some(gb) if gb <= 16 => 4,
+        Some(gb) if gb <= 24 => 6,
+        Some(gb) if gb <= 32 => 8,
+        Some(gb) if gb <= 64 => 16,
+        Some(_) => 24,
+        None => 8,
+    }
+}
+
+/// Under this much free commit or free physical memory, a bulk build runs
+/// no more than [`THROTTLED_WORKERS`] compiles at once; over
+/// [`RESUME_BYTES`] of both, it goes on as before.
+const LOW_BYTES: u64 = 2 << 30;
+const RESUME_BYTES: u64 = 3 << 30;
+const THROTTLED_WORKERS: u64 = 2;
+
+/// Whether a worker about to take a pipeline waits for memory first:
+/// `throttled` is whether it is waiting already, `busy` the compiles in
+/// flight. Never with fewer than [`THROTTLED_WORKERS`] in flight, so the
+/// build always goes on.
+fn waits_for_memory(throttled: bool, commit: u64, phys: u64, busy: u64) -> bool {
+    let line = if throttled { RESUME_BYTES } else { LOW_BYTES };
+    busy >= THROTTLED_WORKERS && (commit < line || phys < line)
+}
+
+/// How many of `max` threads of an offline warm may compile at once with
+/// `free_commit` bytes of commit left, by the line a run's bulk build is
+/// held back at. At least one.
+pub(super) fn effective_compile_slots(max: usize, free_commit: Option<u64>) -> usize {
+    let max = max.max(1);
+    match free_commit {
+        Some(free) if free < LOW_BYTES => max.min(THROTTLED_WORKERS as usize),
+        _ => max,
+    }
+}
+
+/// [`effective_compile_slots`] with the host's commit now.
+pub(super) fn compile_slots_now(max: usize) -> usize {
+    effective_compile_slots(max, memory_status().map(|m| m.ullAvailPageFile))
+}
+
+/// During a bulk build, holds this worker back while memory is short
+/// (VODKA #129, #239), before it takes a pipeline, so none waits with it.
+fn wait_for_memory() {
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    let mut throttled = false;
+    while bulk_building() {
+        let busy = BUSY.load(Ordering::Relaxed);
+        if busy < THROTTLED_WORKERS {
+            return;
+        }
+        let Some(m) = memory_status() else { return };
+        if !waits_for_memory(throttled, m.ullAvailPageFile, m.ullAvailPhys, busy) {
+            return;
+        }
+        throttled = true;
+        if !WARNED.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                free_commit_mb = m.ullAvailPageFile >> 20,
+                free_physical_mb = m.ullAvailPhys >> 20,
+                "host pipeline workers: memory is short; two compile at once until it is freed"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// How many workers make pipelines: three quarters of the logical
-/// processors, 2 to 24. A worker is busy for the whole of a compile (the
+/// processors, 2 to 24, and by default no more than the installed memory
+/// allows ([`memory_cap`]). A worker is busy for the whole of a compile (the
 /// driver's compiler runs on the calling thread), and the whole set is
 /// made while the title stands at its menu ([`holding_input`]), where it
 /// has little to do itself. On a 32-thread PC (16 cores) the
@@ -1870,6 +1955,9 @@ fn worker_count() -> usize {
     } else {
         (logical * 3 / 4).clamp(2, 24)
     };
+    let ram_gib = memory_status().map(|m| m.ullTotalPhys >> 30);
+    // (Rounded down: a "32 GB" PC reports 31.)
+    let default_workers = default_workers.min(memory_cap(ram_gib));
     let workers = match env_val.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
         Some("low") => (logical / 4).max(1),
         Some("medium" | "med") => (logical / 2).max(2),
@@ -1899,6 +1987,58 @@ fn worker_stack() -> Option<usize> {
     }
 }
 
+/// Whether bulk startup/loading pipeline compilation is active (menu hold or
+/// render-phase wait, before gameplay). During bulk builds workers run at
+/// normal priority so Alt-Tabbing to another app (like a browser) does not
+/// starve or EcoQoS-throttle compilation; during gameplay they drop back to
+/// below-normal so stray compiles never preempt title render/audio threads.
+fn bulk_building() -> bool {
+    HOLD.load(Ordering::Relaxed) || AT_PHASES.load(Ordering::Relaxed)
+}
+
+/// Opts a pipeline compile worker out of Windows 11 EcoQoS thread power
+/// throttling so unfocused/Alt-Tabbed pipeline builds keep full CPU clocks.
+fn disable_worker_power_throttling() {
+    // SAFETY: plain call on our own thread; `state` outlives the call.
+    unsafe {
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, SetThreadInformation, THREAD_POWER_THROTTLING_CURRENT_VERSION,
+            THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE,
+            ThreadPowerThrottling,
+        };
+        let state = THREAD_POWER_THROTTLING_STATE {
+            Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+            StateMask: 0,
+        };
+        let _ = SetThreadInformation(
+            GetCurrentThread(),
+            ThreadPowerThrottling,
+            (&raw const state).cast(),
+            size_of_val(&state) as u32,
+        );
+    }
+}
+
+/// Keeps a pipeline worker at `THREAD_PRIORITY_NORMAL` during bulk startup /
+/// loading builds (`bulk == true`) and `THREAD_PRIORITY_BELOW_NORMAL` during
+/// gameplay (`bulk == false`), avoiding redundant syscalls in steady state.
+fn sync_worker_priority(bulk: bool, current_bulk: &mut Option<bool>) {
+    if *current_bulk == Some(bulk) {
+        return;
+    }
+    *current_bulk = Some(bulk);
+    // SAFETY: a plain call on our own thread.
+    unsafe {
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+            THREAD_PRIORITY_NORMAL,
+        };
+        let prio = if bulk { THREAD_PRIORITY_NORMAL } else { THREAD_PRIORITY_BELOW_NORMAL };
+        let _ = SetThreadPriority(GetCurrentThread(), prio);
+    }
+}
+
 /// Starts the workers ([`worker_count`]) on first use.
 fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
@@ -1923,15 +2063,17 @@ fn spawn_worker() -> bool {
     }
     let spawned = builder.spawn(move || {
         WORKER_SLOT.set(slot);
-        // Below the title's own threads (loading, recording).
-        // SAFETY: a plain call on our own thread.
-        unsafe {
-            use windows::Win32::System::Threading::*;
-            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-        }
+        meshwarm::worker_started();
+        // Normal priority during bulk builds, below the title's own threads
+        // (loading, recording) during play; never power-throttled.
+        disable_worker_power_throttling();
+        let mut current_bulk = None;
+        sync_worker_priority(bulk_building(), &mut current_bulk);
         loop {
+            wait_for_memory();
             let asked = Instant::now();
             let p = next();
+            sync_worker_priority(bulk_building(), &mut current_bulk);
             let began = Instant::now();
             {
                 // If the compiler crashes in here this thread never
@@ -2550,5 +2692,42 @@ mod tests {
         assert_eq!(parse_warm(Some(" USED ")), Warm::Used);
         assert_eq!(parse_warm(Some("off")), Warm::Off);
         assert_eq!(parse_warm(Some("0")), Warm::Off);
+    }
+}
+
+#[cfg(test)]
+mod memory_tests {
+    use super::*;
+
+    #[test]
+    fn short_memory_holds_workers_back_but_never_all_of_them() {
+        let (low, between, plenty) = (LOW_BYTES - 1, LOW_BYTES, RESUME_BYTES);
+        assert!(waits_for_memory(false, low, plenty, 4));
+        assert!(waits_for_memory(false, plenty, low, 4));
+        assert!(!waits_for_memory(false, between, between, 4));
+        // Held back once, it waits for the higher line.
+        assert!(waits_for_memory(true, between, plenty, 4));
+        assert!(!waits_for_memory(true, plenty, plenty, 4));
+        // With fewer than two compiling it never waits.
+        assert!(!waits_for_memory(false, 0, 0, 1));
+        assert!(!waits_for_memory(true, 0, 0, 0));
+    }
+
+    #[test]
+    fn offline_compile_slots_follow_the_bulk_throttle() {
+        assert_eq!(effective_compile_slots(24, None), 24);
+        assert_eq!(effective_compile_slots(24, Some(LOW_BYTES)), 24);
+        assert_eq!(effective_compile_slots(24, Some(LOW_BYTES - 1)), 2);
+        assert_eq!(effective_compile_slots(1, Some(0)), 1);
+        assert_eq!(effective_compile_slots(0, None), 1);
+    }
+
+    #[test]
+    fn default_workers_follow_installed_memory() {
+        assert_eq!(memory_cap(Some(15)), 4);
+        assert_eq!(memory_cap(Some(31)), 8);
+        assert_eq!(memory_cap(Some(63)), 16);
+        assert_eq!(memory_cap(Some(127)), 24);
+        assert_eq!(memory_cap(None), 8);
     }
 }

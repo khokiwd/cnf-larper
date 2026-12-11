@@ -1,5 +1,6 @@
 //! larp's picture pass after the title's final composite: luma sharpening
-//! (`LARP_LUMASHARPEN`) and vibrance (`LARP_VIBRANCE`), both off by default.
+//! (`LARP_LUMASHARPEN`), vibrance (`LARP_VIBRANCE`) and then a colour lookup
+//! table (`crate::lut`, the menu's COLOR LUT), all off by default.
 //!
 //! # Where
 //!
@@ -172,10 +173,10 @@ fn settings() -> &'static Settings {
 
 /// Whether the pass is asked for (and not given up).
 pub(crate) fn on() -> bool {
-    settings().on() && GIVEN_UP.get().is_none()
+    (settings().on() || table_here().is_some()) && GIVEN_UP.get().is_none()
 }
 
-const SOURCE: &str = r#"
+const SOURCE: &str = concat!(crate::lut::hlsl!(), r#"
 cbuffer Constants : register(b0) {
     float sharp_strength;
     float sharp_clamp;
@@ -184,8 +185,26 @@ cbuffer Constants : register(b0) {
     float3 balance;
     float pad2;
     int2 last;
+    uint lut_input;   // 0: no table; 1: it takes the picture as shown
+    uint transfer;    // the target: 0 display-encoded, 1 linear (sRGB view)
+    float lut_size;
+    float3 pad3;
+    float3 domain_min;
+    float pad4;
+    float3 domain_scale;
 };
 Texture2D<float4> picture : register(t0);
+Texture3D<float4> table : register(t1);
+SamplerState linear_clamp : register(s0);
+
+float3 graded(float3 rgb) {
+    if (transfer == 0) {
+        return lut_at(table, linear_clamp, rgb, lut_size, domain_min, domain_scale);
+    }
+    float3 light = transfer == 1 ? rgb : lut_srgb_decode(max(rgb, 0.0));
+    float3 out_light = lut_on_light(table, linear_clamp, light, lut_size, domain_min, domain_scale);
+    return transfer == 1 ? out_light : lut_srgb_encode(max(out_light, 0.0));
+}
 
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
 
@@ -215,16 +234,40 @@ float4 ps(float4 position : SV_Position) : SV_Target {
         float saturation = max(rgb.r, max(rgb.g, rgb.b)) - min(rgb.r, min(rgb.g, rgb.b));
         rgb = luma + (rgb - luma) * (1.0 + vibrance * balance * (1.0 - saturate(saturation)));
     }
+    rgb = max(rgb, 0.0);
+    if (lut_input != 0) {
+        rgb = graded(rgb);
+    }
     return float4(max(rgb, 0.0), colour.a);
 }
-"#;
+"#);
 
 /// The shader's constants: strength, clamp, vibrance, (pad), balance,
-/// (pad), the last pixel.
-const CONSTANTS: u32 = 10;
+/// (pad), the last pixel, the table's input and the target's transfer, the
+/// table's size, (pad), the table's domain.
+const CONSTANTS: u32 = 23;
 
-fn constants(s: &Settings, width: u32, height: u32) -> [u32; CONSTANTS as usize] {
+/// What the target's values are (the shader's `transfer`).
+fn transfer(format: DXGI_FORMAT) -> u32 {
+    match format {
+        DXGI_FORMAT_R8G8B8A8_UNORM_SRGB | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => 1,
+        _ => 0,
+    }
+}
+
+/// The table this pass applies. Under HDR output the title's composite writes
+/// linear light in a scale of its own, so the table goes on the HDR10 scene as
+/// it is shown instead (`crate::planes`).
+fn table_here() -> Option<std::sync::Arc<crate::lut::Loaded>> {
+    crate::lut::current().filter(|l| l.kind == crate::lut::Kind::Display && !crate::hdr::hdr_active())
+}
+
+fn constants(s: &Settings, width: u32, height: u32, lut: Option<&crate::lut::Loaded>, transfer: u32) -> [u32; CONSTANTS as usize] {
     let f = f32::to_bits;
+    let (input, size, min, max) = lut.map_or((0, 2, [0.0; 3], [1.0; 3]), |l| {
+        (1, l.cube.size, l.cube.min, l.cube.max)
+    });
+    let scale: [f32; 3] = std::array::from_fn(|i| 1.0 / (max[i] - min[i]));
     [
         f(s.sharpen),
         f(s.clamp),
@@ -236,6 +279,19 @@ fn constants(s: &Settings, width: u32, height: u32) -> [u32; CONSTANTS as usize]
         0,
         width.saturating_sub(1),
         height.saturating_sub(1),
+        input,
+        transfer,
+        f(size as f32),
+        0,
+        0,
+        0,
+        f(min[0]),
+        f(min[1]),
+        f(min[2]),
+        0,
+        f(scale[0]),
+        f(scale[1]),
+        f(scale[2]),
     ]
 }
 
@@ -244,7 +300,7 @@ fn constants(s: &Settings, width: u32, height: u32) -> [u32; CONSTANTS as usize]
 const VIEWS: u32 = 16;
 
 /// The first subresource, as a barrier's range.
-const FIRST: [u32; 6] = [0; 6];
+pub(crate) const FIRST: [u32; 6] = [0; 6];
 
 /// Why the pass was given up for the run.
 static GIVEN_UP: OnceLock<String> = OnceLock::new();
@@ -269,6 +325,8 @@ struct Pass {
     root: ID3D12RootSignature,
     made: Mutex<Vec<(i32, Option<ID3D12PipelineState>)>>,
     copy: Mutex<Option<ID3D12Resource>>,
+    /// The table's texture, and which load it holds.
+    table: Mutex<Option<(u64, ID3D12Resource)>>,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -285,9 +343,19 @@ fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
 impl Pass {
     fn new(device: &ID3D12Device) -> windows::core::Result<Pass> {
         let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        let sampler = D3D12_STATIC_SAMPLER_DESC {
+            Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+            AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            MaxLOD: f32::MAX,
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+            ..Default::default()
+        };
+        // The target's copy (t0) and the table (t1).
         let range = D3D12_DESCRIPTOR_RANGE {
             RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-            NumDescriptors: 1,
+            NumDescriptors: 2,
             BaseShaderRegister: 0,
             RegisterSpace: 0,
             OffsetInDescriptorsFromTableStart: 0,
@@ -305,8 +373,8 @@ impl Pass {
         let desc = D3D12_ROOT_SIGNATURE_DESC {
             NumParameters: params.len() as u32,
             pParameters: params.as_ptr(),
-            NumStaticSamplers: 0,
-            pStaticSamplers: std::ptr::null(),
+            NumStaticSamplers: 1,
+            pStaticSamplers: &sampler,
             Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
         };
         // SAFETY: the description points at the live parameters and range;
@@ -320,7 +388,7 @@ impl Pass {
             let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
             let views: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: kind,
-                NumDescriptors: VIEWS,
+                NumDescriptors: VIEWS * 2,
                 Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                 NodeMask: 0,
             })?;
@@ -333,8 +401,33 @@ impl Pass {
                 root,
                 made: Mutex::default(),
                 copy: Mutex::new(None),
+                table: Mutex::new(None),
             })
         }
+    }
+
+    /// The texture of `lut`'s table: the one there is, else a new one, its
+    /// upload recorded into `list` ahead of the draw that reads it. Lists
+    /// hold what they use, so one that is replaced lives while it is read.
+    fn table(&self, device: &ID3D12Device, list: &HostList, lut: &crate::lut::Loaded) -> Option<ID3D12Resource> {
+        let mut table = self.table.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((load, texture)) = table.as_ref()
+            && *load == lut.load
+        {
+            return Some(texture.clone());
+        }
+        let (texture, upload, footprint) = match upload_table(device, &lut.cube) {
+            Ok(made) => made,
+            Err(e) => {
+                give_up(format!("the colour table's texture ({e})"));
+                return None;
+            }
+        };
+        record_table_copy(&list.list, &texture, &upload, footprint);
+        list.keep(&upload);
+        list.keep(&texture);
+        *table = Some((lut.load, texture.clone()));
+        Some(texture)
     }
 
     /// The pipeline that draws into a target of `format`.
@@ -429,6 +522,87 @@ impl Pass {
     }
 }
 
+/// A texture for `cube` in the common layout, an upload buffer holding its
+/// texels, and where they lie in it.
+pub(crate) fn upload_table(
+    device: &ID3D12Device,
+    cube: &crate::lut::Cube,
+) -> windows::core::Result<(ID3D12Resource, ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> {
+    let size = cube.size;
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+        Width: u64::from(size),
+        Height: size,
+        DepthOrArraySize: size as u16,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_R16G16B16A16_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        ..Default::default()
+    };
+    let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+    let mut total = 0u64;
+    // SAFETY: a query into locals.
+    unsafe { device.GetCopyableFootprints(&desc, 0, 1, 0, Some(&mut footprint), None, None, Some(&mut total)) };
+    let committed = |kind, desc: &D3D12_RESOURCE_DESC, state| -> windows::core::Result<ID3D12Resource> {
+        let heap = D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() };
+        let mut made: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation of a resource.
+        unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, desc, state, None, &mut made)? };
+        made.ok_or_else(windows::core::Error::empty)
+    };
+    let texture = committed(D3D12_HEAP_TYPE_DEFAULT, &desc, D3D12_RESOURCE_STATE_COMMON)?;
+    let buffer = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: total,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    let upload = committed(D3D12_HEAP_TYPE_UPLOAD, &buffer, D3D12_RESOURCE_STATE_GENERIC_READ)?;
+    let pitch = footprint.Footprint.RowPitch as usize;
+    let mut at = std::ptr::null_mut::<core::ffi::c_void>();
+    // SAFETY: an upload buffer of `total` bytes, which holds `size` slices of
+    // `size` rows of `pitch` bytes (the last row to its texels' end); each row
+    // written is `size` texels of 8 bytes, within its pitch.
+    unsafe {
+        upload.Map(0, None, Some(&mut at))?;
+        for (row, texels) in cube.texels.chunks_exact(size as usize).enumerate() {
+            let to = at.cast::<u8>().add(footprint.Offset as usize + row * pitch);
+            std::ptr::copy_nonoverlapping(texels.as_ptr().cast::<u8>(), to, size_of_val(texels));
+        }
+        upload.Unmap(0, None);
+    }
+    Ok((texture, upload, footprint))
+}
+
+/// Records the upload of a table's texels into its texture, which rests in the
+/// common layout before and after.
+pub(crate) fn record_table_copy(
+    list: &ID3D12GraphicsCommandList,
+    texture: &ID3D12Resource,
+    upload: &ID3D12Resource,
+    footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+) {
+    let location = |resource: &ID3D12Resource, kind, anonymous| D3D12_TEXTURE_COPY_LOCATION {
+        // SAFETY: a borrowed pointer the location never releases.
+        pResource: unsafe { std::mem::transmute_copy(resource) },
+        Type: kind,
+        Anonymous: anonymous,
+    };
+    let to = location(texture, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 });
+    let from = location(upload, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint });
+    let [there, back] = crate::barriers::around(texture, FIRST, LAYOUT_COMMON, ACCESS_COPY_DEST);
+    // SAFETY: an open list; the caller keeps both resources while it runs.
+    unsafe {
+        crate::barriers::record_textures(list, &[there]);
+        list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+        crate::barriers::record_textures(list, &[back]);
+    }
+}
+
 /// Whether pixel shaders on the host can load `format` and draw into it.
 fn usable(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
     let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT { Format: format, ..Default::default() };
@@ -476,8 +650,16 @@ pub(crate) fn record(list: &HostList, target: &ID3D12Resource, view: Option<D3D1
     let Some(pipeline) = pass.pipeline(&host.device, format) else { return false };
     let Some(copy) = pass.copy(&host.device, &desc) else { return false };
     let (width, height) = (desc.Width as u32, desc.Height);
-    let constants = constants(settings(), width, height);
-    let slot = pass.next.fetch_add(1, Relaxed) % VIEWS;
+    let lut = table_here();
+    let table = match &lut {
+        Some(lut) => match pass.table(&host.device, list, lut) {
+            Some(table) => Some(table),
+            None => return false,
+        },
+        None => None,
+    };
+    let constants = constants(settings(), width, height, lut.as_deref(), transfer(format));
+    let slot = (pass.next.fetch_add(1, Relaxed) % VIEWS) * 2;
     let cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + (slot * pass.step) as usize };
     let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) };
     let read = D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -488,6 +670,16 @@ pub(crate) fn record(list: &HostList, target: &ID3D12Resource, view: Option<D3D1
             Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
         },
     };
+    let table_view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R16G16B16A16_UNORM,
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE3D,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture3D: D3D12_TEX3D_SRV { MipLevels: 1, ..Default::default() },
+        },
+    };
+    // With no table, a null view: the shader does not read it.
+    let table_cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + pass.step as usize };
     let location = |texture: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: a borrowed pointer the location never releases.
         pResource: unsafe { std::mem::transmute_copy(texture) },
@@ -506,6 +698,7 @@ pub(crate) fn record(list: &HostList, target: &ID3D12Resource, view: Option<D3D1
     // live as long as the process; constants of the root signature's count.
     unsafe {
         host.device.CreateShaderResourceView(&copy, Some(&read), cpu);
+        host.device.CreateShaderResourceView(table.as_ref(), Some(&table_view), table_cpu);
         crate::shows::wrote(cpu, Some(&copy), "as the picture pass's view of its copy of the composite");
         crate::barriers::record_textures(l, &[target_there, copy_there]);
         l.CopyTextureRegion(&location(&copy), 0, 0, 0, &location(target), None);
@@ -529,6 +722,9 @@ pub(crate) fn record(list: &HostList, target: &ID3D12Resource, view: Option<D3D1
         l.DrawInstanced(3, 1, 0, 0);
     }
     list.keep(&copy);
+    if let Some(table) = &table {
+        list.keep(table);
+    }
     PASSES.fetch_add(1, Relaxed);
     true
 }
@@ -625,7 +821,7 @@ mod tests {
     #[test]
     fn constants_layout() {
         let s = Settings { sharpen: 0.65, clamp: 0.035, vibrance: 0.15, balance: [1.0, 2.0, 3.0] };
-        let c = constants(&s, 2560, 1440);
+        let c = constants(&s, 2560, 1440, None, 0);
         let f = f32::from_bits;
         assert_eq!((f(c[0]), f(c[1]), f(c[2])), (0.65, 0.035, 0.15));
         assert_eq!((f(c[4]), f(c[5]), f(c[6])), (1.0, 2.0, 3.0));
@@ -673,5 +869,184 @@ mod tests {
         use windows::core::s;
         crate::host::compile(SOURCE, s!("vs"), s!("vs_5_1")).expect("vertex shader compiles");
         crate::host::compile(SOURCE, s!("ps"), s!("ps_5_1")).expect("pixel shader compiles");
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod lut_device_tests {
+    use super::*;
+    use crate::lut::{Cube, Kind, Loaded};
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+
+    const WIDTH: u32 = 64;
+
+    /// A table of `size` that gives `map` of each grid point.
+    pub(crate) fn cube(size: u32, map: impl Fn([f32; 3]) -> [f32; 3]) -> Cube {
+        let at = |i: u32| i as f32 / (size - 1) as f32;
+        let mut texels = Vec::new();
+        for b in 0..size {
+            for g in 0..size {
+                for r in 0..size {
+                    let v = map([at(r), at(g), at(b)]).map(|v| (v.clamp(0.0, 1.0) * 65535.0).round() as u16);
+                    texels.push([v[0], v[1], v[2], 65535]);
+                }
+            }
+        }
+        Cube { size, min: [0.0; 3], max: [1.0; 3], texels }
+    }
+
+    /// The pass's shader over one row of `pixels`, with `lut`.
+    fn drawn(device: &ID3D12Device, pixels: &[[u32; 3]], lut: Cube, transfer: u32) -> Vec<[u32; 3]> {
+        let pass = Pass::new(device).unwrap();
+        let pipeline = pass.pipeline(device, FORMAT).unwrap();
+        let loaded = Loaded { cube: lut, kind: Kind::Display, view: false, load: 1 };
+        // SAFETY: live objects, held through the run.
+        row(device, pixels, &loaded, |list, source, table| unsafe {
+            device.CreateShaderResourceView(source, None, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu });
+            device.CreateShaderResourceView(table, None, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + pass.step as usize });
+            let off = Settings { sharpen: 0.0, clamp: 0.035, vibrance: 0.0, balance: [1.0; 3] };
+            let constants = constants(&off, WIDTH, 1, Some(&loaded), transfer);
+            list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
+            list.SetGraphicsRootSignature(&pass.root);
+            list.SetPipelineState(&pipeline);
+            list.SetGraphicsRoot32BitConstants(0, CONSTANTS, constants.as_ptr().cast(), 0);
+            list.SetGraphicsRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu });
+        })
+    }
+
+    pub(crate) const FORMAT: DXGI_FORMAT = DXGI_FORMAT_R10G10B10A2_UNORM;
+
+    /// One row of `pixels` (R10G10B10A2) drawn by what `bind` sets, which is
+    /// given the row as a texture and `lut`'s table.
+    pub(crate) fn row(
+        device: &ID3D12Device,
+        pixels: &[[u32; 3]],
+        lut: &Loaded,
+        bind: impl FnOnce(&ID3D12GraphicsCommandList, &ID3D12Resource, &ID3D12Resource),
+    ) -> Vec<[u32; 3]> {
+        let (table, upload, footprint) = upload_table(device, &lut.cube).unwrap();
+        let made = |kind, desc: &D3D12_RESOURCE_DESC, state| {
+            let heap = D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() };
+            let mut out: Option<ID3D12Resource> = None;
+            // SAFETY: plain creation.
+            unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, desc, state, None, &mut out) }.unwrap();
+            out.unwrap()
+        };
+        let texture = |flags| D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: u64::from(WIDTH),
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: FORMAT,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: flags,
+            ..Default::default()
+        };
+        let buffer = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: u64::from(WIDTH) * 4,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let source = made(D3D12_HEAP_TYPE_DEFAULT, &texture(D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_COMMON);
+        let target = made(D3D12_HEAP_TYPE_DEFAULT, &texture(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET), D3D12_RESOURCE_STATE_RENDER_TARGET);
+        let given = made(D3D12_HEAP_TYPE_UPLOAD, &buffer, D3D12_RESOURCE_STATE_GENERIC_READ);
+        let back = made(D3D12_HEAP_TYPE_READBACK, &buffer, D3D12_RESOURCE_STATE_COPY_DEST);
+        let words: Vec<u32> = (0..WIDTH as usize)
+            .map(|i| {
+                let [r, g, b] = pixels[i % pixels.len()];
+                r | g << 10 | b << 20 | 3 << 30
+            })
+            .collect();
+        let row = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+            Offset: 0,
+            Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: FORMAT, Width: WIDTH, Height: 1, Depth: 1, RowPitch: WIDTH * 4 },
+        };
+        let in_buffer = |resource: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: a borrowed pointer the location never releases.
+            pResource: unsafe { std::mem::transmute_copy(resource) },
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: row },
+        };
+        let in_texture = |resource: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: as above.
+            pResource: unsafe { std::mem::transmute_copy(resource) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        // SAFETY: live objects of `device`; the list is run and waited for
+        // before anything it uses is dropped.
+        unsafe {
+            let mut at = std::ptr::null_mut::<core::ffi::c_void>();
+            given.Map(0, None, Some(&mut at)).unwrap();
+            std::ptr::copy_nonoverlapping(words.as_ptr(), at.cast(), words.len());
+            given.Unmap(0, None);
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+                .unwrap();
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+            record_table_copy(&list, &table, &upload, footprint);
+            let [there, again] = crate::barriers::around(&source, FIRST, LAYOUT_COMMON, ACCESS_COPY_DEST);
+            crate::barriers::record_textures(&list, &[there]);
+            list.CopyTextureRegion(&in_texture(&source), 0, 0, 0, &in_buffer(&given), None);
+            crate::barriers::record_textures(&list, &[again]);
+            let rtvs: ID3D12DescriptorHeap = device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                    NumDescriptors: 1,
+                    ..Default::default()
+                })
+                .unwrap();
+            let rtv = rtvs.GetCPUDescriptorHandleForHeapStart();
+            device.CreateRenderTargetView(&target, None, rtv);
+            bind(&list, &source, &table);
+            list.OMSetRenderTargets(1, Some(&rtv), false, None);
+            list.RSSetViewports(&[D3D12_VIEWPORT { Width: WIDTH as f32, Height: 1.0, MaxDepth: 1.0, ..Default::default() }]);
+            list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: WIDTH as i32, bottom: 1 }]);
+            list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            list.DrawInstanced(3, 1, 0, 0);
+            let [out, _] = crate::barriers::around(&target, FIRST, LAYOUT_RENDER_TARGET, ACCESS_COPY_SOURCE);
+            crate::barriers::record_textures(&list, &[out]);
+            list.CopyTextureRegion(&in_buffer(&back), 0, 0, 0, &in_texture(&target), None);
+            list.Close().unwrap();
+            queue.ExecuteCommandLists(&[Some(windows::core::Interface::cast(&list).unwrap())]);
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            queue.Signal(&fence, 1).unwrap();
+            // No event: returns when the fence has the value.
+            fence.SetEventOnCompletion(1, Default::default()).unwrap();
+            let mut at = std::ptr::null_mut::<core::ffi::c_void>();
+            back.Map(0, None, Some(&mut at)).unwrap();
+            let read = std::slice::from_raw_parts(at.cast::<u32>(), pixels.len());
+            let read = read.iter().map(|w| [w & 1023, w >> 10 & 1023, w >> 20 & 1023]).collect();
+            back.Unmap(0, None);
+            read
+        }
+    }
+
+    pub(crate) fn near(a: &[[u32; 3]], b: &[[u32; 3]], within: u32, what: &str) {
+        for (x, y) in a.iter().zip(b) {
+            assert!(x.iter().zip(y).all(|(x, y)| x.abs_diff(*y) <= within), "{what}: {x:?} for {y:?}");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 device"]
+    fn the_pass_looks_colours_up() {
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain device creation on the default adapter.
+        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.unwrap();
+        let device = device.unwrap();
+        let pixels = [[0, 0, 0], [1023, 1023, 1023], [1023, 0, 0], [60, 300, 900], [512, 512, 512], [700, 650, 40]];
+
+        near(&drawn(&device, &pixels, cube(2, |c| c), 0), &pixels, 1, "a table that changes nothing");
+        let swapped: Vec<[u32; 3]> = pixels.iter().map(|&[r, g, b]| [b, g, r]).collect();
+        near(&drawn(&device, &pixels, cube(2, |[r, g, b]| [b, g, r]), 0), &swapped, 1, "red and blue swapped");
     }
 }

@@ -190,8 +190,9 @@ struct Placed {
 static PLACED: Mutex<Option<Placed>> = Mutex::new(None);
 
 /// Where the box is: how much of the room beside it and above it is to its
-/// left and over it (half and half: in the middle).
-static AT: Mutex<(f32, f32)> = Mutex::new((0.5, 0.5));
+/// left and over it (half and half: in the middle). At first up and to the
+/// left: (174, 146) on a 3840x2160 picture.
+static AT: Mutex<(f32, f32)> = Mutex::new((0.104, 0.167));
 
 /// Where on the box it was taken hold of, in the picture's pixels.
 static GRABBED: Mutex<(i32, i32)> = Mutex::new((0, 0));
@@ -269,7 +270,8 @@ pub fn drag(client: (i32, i32, i32, i32)) {
 static RESIZING: Mutex<(bool, bool, u32, u32)> = Mutex::new((true, true, 0, 0));
 
 /// The player's size of the box as a multiple of the picture's own.
-static SIZE: Mutex<f32> = Mutex::new(1.0);
+/// At first 2168 x 1286 on a 3840x2160 picture.
+static SIZE: Mutex<f32> = Mutex::new(0.919);
 
 /// The scales a box can be resized between, in percent.
 const SMALLEST_PCT: u32 = 73;

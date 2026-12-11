@@ -101,6 +101,16 @@ fn one() -> bool {
     })
 }
 
+/// Since the last report, per host queue: `ExecuteCommandLists` of the
+/// title's lists.
+static SENT: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// [`SENT`] since the last call, graphics then compute. With nothing on the
+/// compute queue there is nothing a compute-type host queue could overlap.
+pub(crate) fn take_sent() -> [u64; 2] {
+    [GRAPHICS, COMPUTE].map(|i| SENT[i].swap(0, std::sync::atomic::Ordering::Relaxed))
+}
+
 /// The other host queue.
 pub(crate) const fn other(queue: usize) -> usize {
     1 - queue
@@ -229,6 +239,7 @@ pub(crate) fn submitted(queue: usize) {
 /// queue had work the card may still run that this one was not told to
 /// wait for (diagnostics).
 pub(crate) fn sent(queue: usize, beside: bool) {
+    SENT[queue].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     #[cfg(feature = "diagnostics")]
     {
         count(queue, 1);
